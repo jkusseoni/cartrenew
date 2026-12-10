@@ -152,14 +152,24 @@ export async function installShopifyStoreFromSessionToken(
       .maybeSingle();
 
     if (insertError) {
-      // Race: another request inserted the same shop — treat as success.
+      // Race: another request (or a webhook) inserted this shop after our
+      // lookup, possibly without a token. Save the exchanged token on that
+      // row before reporting success; billing state is left as it is.
       if (insertError.code === "23505") {
-        const { data: raced } = await supabaseAdmin
+        const { data: raced, error: raceUpdateError } = await supabaseAdmin
           .from("stores")
-          .select("id")
+          .update(tokenColumns)
           .eq("shopify_domain", shop)
+          .select("id")
           .maybeSingle();
-        storeId = raced?.id;
+        if (raceUpdateError) {
+          console.error(
+            "[token-exchange] Failed to update concurrently inserted store",
+            raceUpdateError
+          );
+        } else {
+          storeId = raced?.id;
+        }
       }
       if (!storeId) {
         console.error("[token-exchange] Failed to insert store", insertError);
