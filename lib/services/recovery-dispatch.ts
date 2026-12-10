@@ -316,7 +316,15 @@ function outcomeFromDecision(decision: SendOutcomeDecision): RecoveryRunResult['
   return decision.kind === 'sent' ? 'sent' : decision.kind === 'retry' ? 'retry_scheduled' : 'failed'
 }
 
-async function claimCartForFirstAttempt(cartId: string): Promise<boolean> {
+/**
+ * Atomically claim a pending cart for its first send (stamps
+ * processing_started_at; a claim older than CART_CLAIM_STALE_MS can be
+ * taken over). Shared by the cron and the WooCommerce ingest route so they
+ * can't both dispatch the same cart. Returns false when another worker holds
+ * the claim or the cart is no longer pending; throws on DB errors and, inside
+ * withRecoveryRunDeadline, once the run deadline has passed.
+ */
+export async function claimCartForFirstAttempt(cartId: string): Promise<boolean> {
   // Stop claiming new carts once the run budget is spent; the next cron run
   // picks them up. Thrown (not `false`) so the result says why it was skipped.
   if (recoveryRunDeadlineReached()) throw new RecoveryRunDeadlineError()
