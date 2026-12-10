@@ -1,6 +1,61 @@
 import { timingSafeEqual } from "crypto";
-import { auth } from "@clerk/nextjs/server";
+import { auth, clerkClient } from "@clerk/nextjs/server";
+import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
+import { isAdminRole, type SessionClaims } from "@/lib/roles";
+
+export type AdminSessionStatus = 200 | 401 | 403;
+
+/**
+ * Pure decision: no user → 401; admin role in the session claims or in the
+ * user's Clerk publicMetadata → 200; otherwise 403.
+ */
+export function getAdminSessionStatus(
+  userId: string | null | undefined,
+  sessionClaims: SessionClaims | null | undefined,
+  publicMetadataRole?: unknown
+): AdminSessionStatus {
+  if (!userId) return 401;
+  if (isAdminRole(sessionClaims)) return 200;
+  return publicMetadataRole === "admin" ? 200 : 403;
+}
+
+/**
+ * Resolves the current Clerk session's admin status. Uses the session claims
+ * when the JWT template exposes the role, otherwise reads publicMetadata from
+ * Clerk. Throws if Clerk is unavailable; callers treat that as unauthorized.
+ */
+export async function resolveAdminSessionStatus(): Promise<AdminSessionStatus> {
+  const { userId, sessionClaims } = await auth();
+  const fromClaims = getAdminSessionStatus(userId, sessionClaims as SessionClaims | null);
+  if (fromClaims !== 403 || !userId) return fromClaims;
+
+  try {
+    const client = await clerkClient();
+    const user = await client.users.getUser(userId);
+    return getAdminSessionStatus(userId, null, user.publicMetadata?.role);
+  } catch {
+    return 403;
+  }
+}
+
+/**
+ * Server-component guard for admin pages that read service-role data.
+ * Dev mode is bypassed like requireAdmin; non-admins are sent to the dashboard.
+ */
+export async function requireAdminPage(): Promise<void> {
+  if (process.env.NODE_ENV === "development") return;
+
+  let status: AdminSessionStatus = 401;
+  try {
+    status = await resolveAdminSessionStatus();
+  } catch {
+    // Clerk unavailable — treat as signed out.
+  }
+
+  if (status === 401) redirect("/sign-in");
+  if (status !== 200) redirect("/dashboard");
+}
 
 /** Constant-time comparison so the secret cannot be brute-forced via timing. */
 function secretsMatch(provided: string, expected: string): boolean {
@@ -42,9 +97,9 @@ function getProvidedAutomationSecret(req: Request): string | null {
  * Allows the request when any of these hold:
  *  - development mode (local testing)
  *  - a valid `x-admin-secret` header matching ADMIN_PROCESS_SECRET (server-to-server)
- *  - a signed-in Clerk user (dashboard clients)
+ *  - a signed-in Clerk user with role "admin" (dashboard clients)
  *
- * Returns a 401 response to short-circuit with, or null when authorized.
+ * Returns a 401/403 response to short-circuit with, or null when authorized.
  */
 export async function requireAdmin(req: Request): Promise<NextResponse | null> {
   if (process.env.NODE_ENV === "development") {
@@ -58,9 +113,12 @@ export async function requireAdmin(req: Request): Promise<NextResponse | null> {
   }
 
   try {
-    const { userId } = await auth();
-    if (userId) {
+    const status = await resolveAdminSessionStatus();
+    if (status === 200) {
       return null;
+    }
+    if (status === 403) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
   } catch {
     // Clerk unavailable (e.g. missing keys) — fall through to 401.
