@@ -9,6 +9,7 @@
  *   WHATSAPP_ACCESS_TOKEN      permanent System User token (Business Settings → System Users)
  *   WHATSAPP_PHONE_NUMBER_ID   from Meta app → Use case → WhatsApp → Production setup
  *   WHATSAPP_API_VERSION       optional, defaults to "v22.0"
+ *   WHATSAPP_TEMPLATE_LANG     optional template language code, defaults to "en"
  */
 
 import { e164ToWhatsAppRecipient, maskPhone, toE164 } from '@/lib/phone'
@@ -27,6 +28,15 @@ function cleanEnv(value?: string | null): string {
     return token
   }
   
+  /**
+   * Template language for recovery sends: WHATSAPP_TEMPLATE_LANG (e.g. "en_US",
+   * "en_IN"), falling back to "en". Must match the language the template was
+   * approved in on Meta, otherwise Graph rejects the send.
+   */
+  export function whatsAppTemplateLanguage(): string {
+    return cleanEnv(process.env.WHATSAPP_TEMPLATE_LANG) || 'en'
+  }
+
   const PLACEHOLDER_PATTERNS = [
     /^\[.*\]$/,
     /\[PASTE/i,
@@ -250,7 +260,7 @@ function cleanEnv(value?: string | null): string {
       type: 'template',
       template: {
         name: options.templateName,
-        language: { code: options.languageCode || 'en' },
+        language: { code: cleanEnv(options.languageCode) || whatsAppTemplateLanguage() },
         ...(components ? { components } : {}),
       },
     }

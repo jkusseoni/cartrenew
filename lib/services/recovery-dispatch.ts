@@ -35,6 +35,7 @@ import {
   sendNamedWhatsAppTemplate,
   sendWhatsAppMessage,
   type WhatsAppSendResult,
+  whatsAppTemplateLanguage,
 } from '@/lib/services/whatsapp-meta'
 import { WHATSAPP_OPTED_OUT_ERROR } from '@/lib/whatsapp/opt-out'
 
@@ -67,7 +68,7 @@ export function sendRecoveryTemplate({
 }): Promise<WhatsAppSendResult> {
   return sendWhatsAppMessage(phone, {
     templateName: RECOVERY_TEMPLATE_NAME,
-    languageCode: 'en',
+    languageCode: whatsAppTemplateLanguage(),
     bodyVariables: buildAbandonedCartTemplateVariables({ customerName, checkoutUrl }),
   })
 }
@@ -76,7 +77,7 @@ export function sendRecoveryTemplate({
 export function sendNamedTemplate({
   phone,
   templateName,
-  languageCode = 'en',
+  languageCode = whatsAppTemplateLanguage(),
   bodyVariables = [],
 }: {
   phone: string
