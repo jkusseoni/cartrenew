@@ -42,8 +42,10 @@ export async function GET(request: NextRequest) {
  * using the Meta app secret. Pingza also records inbound STOP-style replies
  * as opt-outs (no reply is sent); other incoming messages are acknowledged
  * and ignored. CartRenew, which Meta calls for the shared number, forwards
- * opt-out payloads to Pingza after responding. Returns 500 only on DB errors
- * so Meta retries; applying an event twice is a no-op.
+ * opt-out payloads to Pingza BEFORE responding and returns 500 if that
+ * forward fails, so Meta retries and the opt-out is not lost. Status-only
+ * forwards (unknown wamids) stay best-effort after the response. Otherwise
+ * returns 500 only on DB errors; applying an event twice is a no-op.
  *
  * Logs at each decision point carry no phone numbers, message text or body.
  */
@@ -130,6 +132,7 @@ export async function POST(request: NextRequest) {
     }
   }
   const optOutCount = brand.isDefault ? {} : { opt_outs: optOuts };
+  let optOutForwardFailed = false;
 
   if (brand.isDefault) {
     const common = {
@@ -147,12 +150,13 @@ export async function POST(request: NextRequest) {
     const decision = optOutDecision.forward ? optOutDecision : statusDecision;
     if (decision.forward && signatureHeader) {
       const { url } = decision;
-      const via = runAfterResponse(() =>
-        forwardOptOutWebhook({ url, rawBody, signature: signatureHeader })
-      );
+      const forward = () => forwardOptOutWebhook({ url, rawBody, signature: signatureHeader });
       if (optOutDecision.forward) {
-        console.log(`${LOG} forward scheduled via=${via}`);
+        // An opt-out must reach Pingza: await it and let Meta retry on failure.
+        console.log(`${LOG} forward awaited reason=opt_out`);
+        optOutForwardFailed = !(await forward());
       } else {
+        const via = runAfterResponse(forward);
         console.log(
           `${LOG} forward scheduled via=${via} unknown_message=${counts.unknown_message}`
         );
@@ -166,6 +170,13 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  if (optOutForwardFailed) {
+    console.error(`${LOG} opt-out forward failed; returning 500 so Meta retries`);
+    return NextResponse.json(
+      { success: false, ...counts, ...optOutCount, forward_failed: true },
+      { status: 500 }
+    );
+  }
   if (counts.errors > 0) {
     return NextResponse.json({ success: false, ...counts, ...optOutCount }, { status: 500 });
   }
