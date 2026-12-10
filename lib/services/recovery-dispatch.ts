@@ -46,6 +46,36 @@ export const RECOVERY_TEMPLATE_NAME = 'abandoned_cart_reminder'
 /** A first-attempt claim older than this is considered abandoned (crashed run). */
 const CART_CLAIM_STALE_MS = 15 * 60 * 1000
 
+/**
+ * A message 'queued' (claimed for a send) longer than this belongs to a run
+ * that died mid-send. Same window as the cart claim.
+ */
+export const MESSAGE_CLAIM_STALE_MS = 15 * 60 * 1000
+
+export const STALE_CLAIM_ERROR = 'stale_claim'
+
+/** Postgres undefined_column / PostgREST unknown column: migration not applied yet. */
+function isMissingColumnError(error: { code?: string | null; message?: string | null }): boolean {
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    /processing_started_at/.test(error.message ?? '')
+  )
+}
+
+/**
+ * PostgREST filter for stale queued rows. Rows claimed by the retry pass
+ * carry processing_started_at; rows inserted straight as 'queued' (first
+ * attempts, webhook dispatch) have it null and are judged by created_at,
+ * which is when their send started.
+ */
+export function staleQueuedMessageFilter(staleBefore: string): string {
+  return [
+    `processing_started_at.lt.${staleBefore}`,
+    `and(processing_started_at.is.null,created_at.lt.${staleBefore})`,
+  ].join(',')
+}
+
 /** Max ids per `.in()` filter, keeps PostgREST URLs short. */
 const IN_FILTER_CHUNK = 100
 
@@ -626,14 +656,70 @@ async function failMessage(messageId: string, reason: string, fromStatus: 'pendi
 }
 
 /**
+ * Fail messages stuck in 'queued' past MESSAGE_CLAIM_STALE_MS. They are NOT
+ * handed back to 'pending': the run may have died after Meta accepted the
+ * send, and a retry would be a duplicate billable message. Their carts are
+ * finalized like any other failed send. Returns the number of rows failed.
+ */
+export async function sweepStaleQueuedMessages(now = Date.now()): Promise<number> {
+  const staleBefore = new Date(now - MESSAGE_CLAIM_STALE_MS).toISOString()
+  const { data, error } = await supabaseAdmin
+    .from('messages')
+    .update({ status: 'failed', error_message: STALE_CLAIM_ERROR, next_retry_at: null })
+    .eq('status', 'queued')
+    .or(staleQueuedMessageFilter(staleBefore))
+    .select('id, cart_id')
+
+  if (error) {
+    // Never block the run on the sweep (e.g. migration not applied yet).
+    console.error(
+      isMissingColumnError(error)
+        ? 'Stale queued sweep skipped — apply db/migrations/2026-12-10-messages-processing-started-at.sql'
+        : 'Stale queued sweep failed:',
+      redactSecrets(error.message ?? '')
+    )
+    return 0
+  }
+
+  const cartIds = (data ?? []).map((row) => row.cart_id as string)
+  if (cartIds.length) {
+    console.warn(`Failed ${cartIds.length} message(s) stuck in queued (${STALE_CLAIM_ERROR})`)
+    await recordCartSendFailure(cartIds, STALE_CLAIM_ERROR, { final: true })
+  }
+  return cartIds.length
+}
+
+/** pending -> queued for one message; stamps processing_started_at when the column exists. */
+async function claimPendingMessage(messageId: string): Promise<boolean> {
+  const claim = (update: { status: 'queued'; processing_started_at?: string }) =>
+    supabaseAdmin
+      .from('messages')
+      .update(update)
+      .eq('id', messageId)
+      .eq('status', 'pending')
+      .select('id')
+
+  let { data, error } = await claim({ status: 'queued', processing_started_at: nowIso() })
+  if (error && isMissingColumnError(error)) {
+    ;({ data, error } = await claim({ status: 'queued' }))
+  }
+  if (error) throw new Error(error.message)
+  return (data?.length ?? 0) > 0
+}
+
+/**
  * Retry pending messages whose next_retry_at has passed (capped at
  * MAX_SEND_ATTEMPTS). Pending messages older than the send window are
  * marked failed without sending.
  */
 export async function processDueRetries({ limit = 25 } = {}): Promise<{
   expired: number
+  /** Messages failed by the stale-claim sweep this run. */
+  staleClaims: number
   results: RecoveryRunResult[]
 }> {
+  const staleClaims = await sweepStaleQueuedMessages()
+
   const cutoff = new Date(Date.now() - RECOVERY_SEND_MAX_AGE_MS).toISOString()
   const { data: expiredRows, error: expireError } = await supabaseAdmin
     .from('messages')
@@ -675,14 +761,7 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
         continue
       }
 
-      const { data: claimed, error: claimError } = await supabaseAdmin
-        .from('messages')
-        .update({ status: 'queued' })
-        .eq('id', message.id)
-        .eq('status', 'pending')
-        .select('id')
-      if (claimError) throw new Error(claimError.message)
-      if (!claimed?.length) {
+      if (!(await claimPendingMessage(message.id))) {
         results.push({ id: message.id, cartId: message.cart_id, outcome: 'skipped', reason: 'already_claimed' })
         continue
       }
@@ -770,5 +849,5 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
     }
   }
 
-  return { expired: expiredCartIds.length, results }
+  return { expired: expiredCartIds.length, staleClaims, results }
 }

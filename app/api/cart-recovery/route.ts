@@ -25,8 +25,8 @@ const RUN_BUDGET_MS = 45_000;
  * /api/webhooks/shopify, which writes Supabase `abandoned_carts`.
  *
  * Each run (see lib/services/recovery-dispatch.ts):
- *   1. retries `messages` rows stuck in pending past next_retry_at (capped,
- *      then failed);
+ *   1. fails `messages` rows stuck in queued > 15 min ('stale_claim'), then
+ *      retries rows in pending past next_retry_at (capped, then failed);
  *   2. sends the first reminder for recent pending carts never attempted.
  * Carts are marked 'messaged' only after the Graph API accepts a send.
  */
@@ -77,6 +77,7 @@ export async function GET(request: NextRequest) {
     const summary = {
       success: true,
       expiredRetries: retries.expired,
+      staleClaims: retries.staleClaims,
       retried: retries.results.length,
       firstAttempts: firstAttempts.length,
       sent: count("sent"),

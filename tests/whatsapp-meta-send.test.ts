@@ -125,6 +125,6 @@ test("past the run deadline the cron claims nothing and sends nothing", () => {
   assert.equal(out.graph, 0)
   assert.deepEqual(out.retries.results, [])
   assert.deepEqual(out.first, [{ id: "cart-1", cartId: "cart-1", outcome: "skipped", reason: "run_deadline_reached" }])
-  // Only the expiry sweep writes; no claim (PATCH) on messages or carts.
-  assert.deepEqual(out.writes, ["PATCH /rest/v1/messages"])
+  // Only the stale-claim and expiry sweeps write; no claim on messages or carts.
+  assert.deepEqual(out.writes, ["PATCH /rest/v1/messages", "PATCH /rest/v1/messages"])
 })
