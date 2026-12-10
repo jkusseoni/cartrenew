@@ -1,4 +1,4 @@
-import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import { Queue, UnrecoverableError, Worker, type ConnectionOptions } from 'bullmq';
 import IORedis from 'ioredis';
 import { prisma } from '@/lib/prisma';
 import { sendWhatsAppMessage, whatsAppTemplateLanguage } from '@/lib/services/whatsapp-meta';
@@ -60,6 +60,10 @@ if (!globalForRedis.whatsappWorker) {
 
         if (!result.success) {
           console.error(`❌ [BullMQ] Meta WhatsApp API error for Job ${job.id}:`, result.error);
+          if (result.outcomeUnknown) {
+            // Meta may have accepted it; a BullMQ retry could send a duplicate.
+            throw new UnrecoverableError(result.error || 'WhatsApp send outcome unknown');
+          }
           throw new Error(result.error || 'Meta API request failed');
         }
 

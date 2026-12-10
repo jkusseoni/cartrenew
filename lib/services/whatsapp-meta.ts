@@ -16,6 +16,14 @@ import { e164ToWhatsAppRecipient, maskPhone, toE164 } from '@/lib/phone'
 import { redactSecrets } from '@/lib/services/redact-secrets'
 import { checkWhatsAppOptOut } from '@/lib/services/whatsapp-opt-out'
 import { WHATSAPP_OPT_OUT_CHECK_FAILED, WHATSAPP_OPTED_OUT_ERROR } from '@/lib/whatsapp/opt-out'
+import { WHATSAPP_SEND_OUTCOME_UNKNOWN } from '@/lib/recovery-retry-policy'
+
+/**
+ * Abort a Graph send after this long. Generous on purpose: Graph is usually
+ * fast, and every timeout is an unknown outcome (see
+ * WHATSAPP_SEND_OUTCOME_UNKNOWN), so a short budget would drop real sends.
+ */
+export const WHATSAPP_REQUEST_TIMEOUT_MS = 20_000
 
 function cleanEnv(value?: string | null): string {
     return (value ?? '').replace(/['"]/g, '').trim()
@@ -152,6 +160,12 @@ function cleanEnv(value?: string | null): string {
   
   export type WhatsAppSendResult = {
     success: boolean
+    /**
+     * True when the request timed out after it was sent: Meta may have
+     * accepted the message. error is WHATSAPP_SEND_OUTCOME_UNKNOWN; do not
+     * retry blindly.
+     */
+    outcomeUnknown?: boolean
     messageId?: string | null
     status?: string | null
     error?: string | null
@@ -165,6 +179,8 @@ function cleanEnv(value?: string | null): string {
     languageCode?: string
     /** Positional body variables — index 0 fills {{1}}, index 1 fills {{2}}, etc. */
     bodyVariables?: string[]
+    /** Graph request timeout; defaults to WHATSAPP_REQUEST_TIMEOUT_MS. */
+    requestTimeoutMs?: number
   }
   
   /**
@@ -244,6 +260,12 @@ function cleanEnv(value?: string | null): string {
     const phoneNumberId = cleanEnv(process.env.WHATSAPP_PHONE_NUMBER_ID)
     const apiVersion = cleanEnv(process.env.WHATSAPP_API_VERSION) || 'v22.0'
     const url = `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`
+    const requestTimeoutMs =
+      typeof options.requestTimeoutMs === 'number' &&
+      Number.isFinite(options.requestTimeoutMs) &&
+      options.requestTimeoutMs > 0
+        ? Math.floor(options.requestTimeoutMs)
+        : WHATSAPP_REQUEST_TIMEOUT_MS
   
     const components = options.bodyVariables?.length
       ? [
@@ -279,6 +301,7 @@ function cleanEnv(value?: string | null): string {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(requestTimeoutMs),
       })
   
       const data = await response.json()
@@ -316,6 +339,22 @@ function cleanEnv(value?: string | null): string {
         templateName: options.templateName,
       }
     } catch (err: unknown) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        // The body may already be with Meta, so this is not a clean failure.
+        console.error('❌ Meta WhatsApp API request timed out — outcome unknown, not retrying:', {
+          to: maskPhone(to),
+          templateName: options.templateName,
+          timeoutMs: requestTimeoutMs,
+        })
+        return {
+          success: false,
+          outcomeUnknown: true,
+          error: WHATSAPP_SEND_OUTCOME_UNKNOWN,
+          to,
+          templateName: options.templateName,
+          status: 'unknown',
+        }
+      }
       const message = redactSecrets(err instanceof Error ? err.message : String(err))
       console.error('❌ Meta WhatsApp API request failed:', {
         name: err instanceof Error ? err.name : 'Error',

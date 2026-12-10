@@ -13,12 +13,24 @@ export const RECOVERY_INACTIVITY_MS = 60 * 60 * 1000
 
 const BASE_RETRY_DELAY_MS = 5 * 60 * 1000
 
-/** Errors that will not succeed on retry (bad/unknown phone, recipient opted out). */
+/**
+ * The Graph request timed out after it was sent: Meta may or may not have
+ * accepted (and billed) the message. Never auto-retried, so a slow Graph
+ * response can't turn into a duplicate billable send. Rows carrying this
+ * error are the ones to reconcile by hand if needed.
+ */
+export const WHATSAPP_SEND_OUTCOME_UNKNOWN = 'whatsapp_send_outcome_unknown'
+
+/**
+ * Errors that are not retried: bad/unknown phone, recipient opted out, or a
+ * send whose outcome is unknown (retrying could deliver a duplicate).
+ */
 const PERMANENT_SEND_ERRORS = new Set([
   'phone_missing',
   'phone_invalid',
   'phone_country_unknown',
   'whatsapp_opted_out',
+  WHATSAPP_SEND_OUTCOME_UNKNOWN,
 ])
 
 export function isPermanentSendError(error: string | null | undefined): boolean {

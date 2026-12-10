@@ -12,6 +12,8 @@
  *   than RECOVERY_SEND_MAX_AGE_MS.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import { supabaseAdmin } from '@/lib/supabase'
 import { maskPhone } from '@/lib/phone'
 import { getTrackedRecoveryUrl } from '@/lib/recovery-link'
@@ -46,6 +48,32 @@ const CART_CLAIM_STALE_MS = 15 * 60 * 1000
 
 /** Max ids per `.in()` filter, keeps PostgREST URLs short. */
 const IN_FILTER_CHUNK = 100
+
+/**
+ * Run deadline for the cron worker. Scoped with AsyncLocalStorage so the
+ * per-item checks (claimCartForFirstAttempt, the retry loop) see it without
+ * threading it through every call; outside withRecoveryRunDeadline there is
+ * no deadline (webhook and WooCommerce dispatch are unaffected).
+ */
+const runDeadline = new AsyncLocalStorage<number>()
+
+export const RECOVERY_RUN_DEADLINE_REACHED = 'run_deadline_reached'
+
+class RecoveryRunDeadlineError extends Error {
+  constructor() {
+    super(RECOVERY_RUN_DEADLINE_REACHED)
+    this.name = 'RecoveryRunDeadlineError'
+  }
+}
+
+export function withRecoveryRunDeadline<T>(deadlineAt: number, fn: () => Promise<T>): Promise<T> {
+  return runDeadline.run(deadlineAt, fn)
+}
+
+function recoveryRunDeadlineReached(): boolean {
+  const deadlineAt = runDeadline.getStore()
+  return deadlineAt !== undefined && Date.now() >= deadlineAt
+}
 
 function nowIso() {
   return new Date().toISOString()
@@ -259,6 +287,9 @@ function outcomeFromDecision(decision: SendOutcomeDecision): RecoveryRunResult['
 }
 
 async function claimCartForFirstAttempt(cartId: string): Promise<boolean> {
+  // Stop claiming new carts once the run budget is spent; the next cron run
+  // picks them up. Thrown (not `false`) so the result says why it was skipped.
+  if (recoveryRunDeadlineReached()) throw new RecoveryRunDeadlineError()
   const staleBefore = new Date(Date.now() - CART_CLAIM_STALE_MS).toISOString()
   const { data, error } = await supabaseAdmin
     .from('abandoned_carts')
@@ -631,6 +662,8 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
   const results: RecoveryRunResult[] = []
 
   for (const message of (dueRows ?? []) as PendingMessageRow[]) {
+    // Never start another send past the run budget; the row stays pending.
+    if (recoveryRunDeadlineReached()) break
     let claimedForSend = false
     try {
       const attemptsSoFar = message.attempt_count ?? 0

@@ -66,3 +66,65 @@ test("WHATSAPP_TEMPLATE_LANG sets the template language; explicit languageCode s
 test("template language defaults to en when WHATSAPP_TEMPLATE_LANG is unset", () => {
   assert.deepEqual(runChild(LANGUAGE_SCENARIO), ["en", "en", "en", "es"])
 })
+
+test("a Graph timeout is an unknown outcome, never retried", () => {
+  const out = runChild(`
+    globalThis.__graph = (init) => new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason))
+    })
+    const { sendWhatsAppMessage } = await load("./lib/services/whatsapp-meta.ts")
+    const { decideAfterAttempt } = await load("./lib/recovery-retry-policy.ts")
+    // AbortSignal.timeout's timer is unref'd; keep the child alive until it fires.
+    const keepAlive = setTimeout(() => {}, 5_000)
+    const result = await sendWhatsAppMessage("+447700900123", { templateName: "abandoned_cart_reminder", requestTimeoutMs: 50 })
+    clearTimeout(keepAlive)
+    console.log("RESULT:" + JSON.stringify({ result, decision: decideAfterAttempt(false, result.error, 1) }))
+  `)
+  assert.equal(out.result.success, false)
+  assert.equal(out.result.outcomeUnknown, true)
+  assert.equal(out.result.error, "whatsapp_send_outcome_unknown")
+  assert.deepEqual(out.decision, { kind: "failed", reason: "whatsapp_send_outcome_unknown" })
+})
+
+test("the Graph send carries a 20s abort signal by default", () => {
+  const out = runChild(`
+    let hasSignal = false
+    globalThis.__graph = async (init) => {
+      hasSignal = init.signal instanceof AbortSignal
+      return json({ messages: [{ id: "wamid.test" }], contacts: [{}] })
+    }
+    const { sendWhatsAppMessage, WHATSAPP_REQUEST_TIMEOUT_MS } = await load("./lib/services/whatsapp-meta.ts")
+    const result = await sendWhatsAppMessage("+447700900123", { templateName: "abandoned_cart_reminder" })
+    console.log("RESULT:" + JSON.stringify({ success: result.success, hasSignal, timeout: WHATSAPP_REQUEST_TIMEOUT_MS }))
+  `)
+  assert.deepEqual(out, { success: true, hasSignal: true, timeout: 20_000 })
+})
+
+test("past the run deadline the cron claims nothing and sends nothing", () => {
+  const out = runChild(`
+    const restCalls = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url ?? String(input)
+      if (url.includes("/rest/v1/")) restCalls.push((init.method || "GET") + " " + new URL(url).pathname)
+      if (url.includes("/rest/v1/abandoned_carts") && (init.method || "GET") === "GET") {
+        return json([{ id: "cart-1", store_id: "s1", customer_phone: "+447700900123", customer_name: "Asha", checkout_url: "https://shop.test/c" }])
+      }
+      if (url.includes("/rest/v1/messages") && (init.method || "GET") === "GET") {
+        return json(url.includes("next_retry_at") ? [{ id: "m1", cart_id: "cart-2", phone: "+447700900124", attempt_count: 1 }] : [])
+      }
+      return realFetch(input, init)
+    }
+    const { processDueRetries, processFirstAttempts, withRecoveryRunDeadline } = await load("./lib/services/recovery-dispatch.ts")
+    const out = await withRecoveryRunDeadline(Date.now() - 1, async () => ({
+      retries: await processDueRetries({ limit: 5 }),
+      first: await processFirstAttempts({ limit: 5 }),
+    }))
+    console.log("RESULT:" + JSON.stringify({ ...out, graph: graphBodies.length, writes: restCalls.filter((c) => !c.startsWith("GET")) }))
+  `)
+  assert.equal(out.graph, 0)
+  assert.deepEqual(out.retries.results, [])
+  assert.deepEqual(out.first, [{ id: "cart-1", cartId: "cart-1", outcome: "skipped", reason: "run_deadline_reached" }])
+  // Only the expiry sweep writes; no claim (PATCH) on messages or carts.
+  assert.deepEqual(out.writes, ["PATCH /rest/v1/messages"])
+})
