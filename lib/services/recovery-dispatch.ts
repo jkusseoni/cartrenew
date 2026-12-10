@@ -12,6 +12,8 @@
  *   than RECOVERY_SEND_MAX_AGE_MS.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import { supabaseAdmin } from '@/lib/supabase'
 import { maskPhone } from '@/lib/phone'
 import { getTrackedRecoveryUrl } from '@/lib/recovery-link'
@@ -35,6 +37,7 @@ import {
   sendNamedWhatsAppTemplate,
   sendWhatsAppMessage,
   type WhatsAppSendResult,
+  whatsAppTemplateLanguage,
 } from '@/lib/services/whatsapp-meta'
 import { WHATSAPP_OPTED_OUT_ERROR } from '@/lib/whatsapp/opt-out'
 
@@ -43,8 +46,64 @@ export const RECOVERY_TEMPLATE_NAME = 'abandoned_cart_reminder'
 /** A first-attempt claim older than this is considered abandoned (crashed run). */
 const CART_CLAIM_STALE_MS = 15 * 60 * 1000
 
+/**
+ * A message 'queued' (claimed for a send) longer than this belongs to a run
+ * that died mid-send. Same window as the cart claim.
+ */
+export const MESSAGE_CLAIM_STALE_MS = 15 * 60 * 1000
+
+export const STALE_CLAIM_ERROR = 'stale_claim'
+
+/** Postgres undefined_column / PostgREST unknown column: migration not applied yet. */
+function isMissingColumnError(error: { code?: string | null; message?: string | null }): boolean {
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    /processing_started_at/.test(error.message ?? '')
+  )
+}
+
+/**
+ * PostgREST filter for stale queued rows. Rows claimed by the retry pass
+ * carry processing_started_at; rows inserted straight as 'queued' (first
+ * attempts, webhook dispatch) have it null and are judged by created_at,
+ * which is when their send started.
+ */
+export function staleQueuedMessageFilter(staleBefore: string): string {
+  return [
+    `processing_started_at.lt.${staleBefore}`,
+    `and(processing_started_at.is.null,created_at.lt.${staleBefore})`,
+  ].join(',')
+}
+
 /** Max ids per `.in()` filter, keeps PostgREST URLs short. */
 const IN_FILTER_CHUNK = 100
+
+/**
+ * Run deadline for the cron worker. Scoped with AsyncLocalStorage so the
+ * per-item checks (claimCartForFirstAttempt, the retry loop) see it without
+ * threading it through every call; outside withRecoveryRunDeadline there is
+ * no deadline (webhook and WooCommerce dispatch are unaffected).
+ */
+const runDeadline = new AsyncLocalStorage<number>()
+
+export const RECOVERY_RUN_DEADLINE_REACHED = 'run_deadline_reached'
+
+class RecoveryRunDeadlineError extends Error {
+  constructor() {
+    super(RECOVERY_RUN_DEADLINE_REACHED)
+    this.name = 'RecoveryRunDeadlineError'
+  }
+}
+
+export function withRecoveryRunDeadline<T>(deadlineAt: number, fn: () => Promise<T>): Promise<T> {
+  return runDeadline.run(deadlineAt, fn)
+}
+
+function recoveryRunDeadlineReached(): boolean {
+  const deadlineAt = runDeadline.getStore()
+  return deadlineAt !== undefined && Date.now() >= deadlineAt
+}
 
 function nowIso() {
   return new Date().toISOString()
@@ -67,7 +126,7 @@ export function sendRecoveryTemplate({
 }): Promise<WhatsAppSendResult> {
   return sendWhatsAppMessage(phone, {
     templateName: RECOVERY_TEMPLATE_NAME,
-    languageCode: 'en',
+    languageCode: whatsAppTemplateLanguage(),
     bodyVariables: buildAbandonedCartTemplateVariables({ customerName, checkoutUrl }),
   })
 }
@@ -76,7 +135,7 @@ export function sendRecoveryTemplate({
 export function sendNamedTemplate({
   phone,
   templateName,
-  languageCode = 'en',
+  languageCode = whatsAppTemplateLanguage(),
   bodyVariables = [],
 }: {
   phone: string
@@ -257,7 +316,18 @@ function outcomeFromDecision(decision: SendOutcomeDecision): RecoveryRunResult['
   return decision.kind === 'sent' ? 'sent' : decision.kind === 'retry' ? 'retry_scheduled' : 'failed'
 }
 
-async function claimCartForFirstAttempt(cartId: string): Promise<boolean> {
+/**
+ * Atomically claim a pending cart for its first send (stamps
+ * processing_started_at; a claim older than CART_CLAIM_STALE_MS can be
+ * taken over). Shared by the cron and the WooCommerce ingest route so they
+ * can't both dispatch the same cart. Returns false when another worker holds
+ * the claim or the cart is no longer pending; throws on DB errors and, inside
+ * withRecoveryRunDeadline, once the run deadline has passed.
+ */
+export async function claimCartForFirstAttempt(cartId: string): Promise<boolean> {
+  // Stop claiming new carts once the run budget is spent; the next cron run
+  // picks them up. Thrown (not `false`) so the result says why it was skipped.
+  if (recoveryRunDeadlineReached()) throw new RecoveryRunDeadlineError()
   const staleBefore = new Date(Date.now() - CART_CLAIM_STALE_MS).toISOString()
   const { data, error } = await supabaseAdmin
     .from('abandoned_carts')
@@ -594,14 +664,70 @@ async function failMessage(messageId: string, reason: string, fromStatus: 'pendi
 }
 
 /**
+ * Fail messages stuck in 'queued' past MESSAGE_CLAIM_STALE_MS. They are NOT
+ * handed back to 'pending': the run may have died after Meta accepted the
+ * send, and a retry would be a duplicate billable message. Their carts are
+ * finalized like any other failed send. Returns the number of rows failed.
+ */
+export async function sweepStaleQueuedMessages(now = Date.now()): Promise<number> {
+  const staleBefore = new Date(now - MESSAGE_CLAIM_STALE_MS).toISOString()
+  const { data, error } = await supabaseAdmin
+    .from('messages')
+    .update({ status: 'failed', error_message: STALE_CLAIM_ERROR, next_retry_at: null })
+    .eq('status', 'queued')
+    .or(staleQueuedMessageFilter(staleBefore))
+    .select('id, cart_id')
+
+  if (error) {
+    // Never block the run on the sweep (e.g. migration not applied yet).
+    console.error(
+      isMissingColumnError(error)
+        ? 'Stale queued sweep skipped — apply db/migrations/2026-12-10-messages-processing-started-at.sql'
+        : 'Stale queued sweep failed:',
+      redactSecrets(error.message ?? '')
+    )
+    return 0
+  }
+
+  const cartIds = (data ?? []).map((row) => row.cart_id as string)
+  if (cartIds.length) {
+    console.warn(`Failed ${cartIds.length} message(s) stuck in queued (${STALE_CLAIM_ERROR})`)
+    await recordCartSendFailure(cartIds, STALE_CLAIM_ERROR, { final: true })
+  }
+  return cartIds.length
+}
+
+/** pending -> queued for one message; stamps processing_started_at when the column exists. */
+async function claimPendingMessage(messageId: string): Promise<boolean> {
+  const claim = (update: { status: 'queued'; processing_started_at?: string }) =>
+    supabaseAdmin
+      .from('messages')
+      .update(update)
+      .eq('id', messageId)
+      .eq('status', 'pending')
+      .select('id')
+
+  let { data, error } = await claim({ status: 'queued', processing_started_at: nowIso() })
+  if (error && isMissingColumnError(error)) {
+    ;({ data, error } = await claim({ status: 'queued' }))
+  }
+  if (error) throw new Error(error.message)
+  return (data?.length ?? 0) > 0
+}
+
+/**
  * Retry pending messages whose next_retry_at has passed (capped at
  * MAX_SEND_ATTEMPTS). Pending messages older than the send window are
  * marked failed without sending.
  */
 export async function processDueRetries({ limit = 25 } = {}): Promise<{
   expired: number
+  /** Messages failed by the stale-claim sweep this run. */
+  staleClaims: number
   results: RecoveryRunResult[]
 }> {
+  const staleClaims = await sweepStaleQueuedMessages()
+
   const cutoff = new Date(Date.now() - RECOVERY_SEND_MAX_AGE_MS).toISOString()
   const { data: expiredRows, error: expireError } = await supabaseAdmin
     .from('messages')
@@ -630,6 +756,8 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
   const results: RecoveryRunResult[] = []
 
   for (const message of (dueRows ?? []) as PendingMessageRow[]) {
+    // Never start another send past the run budget; the row stays pending.
+    if (recoveryRunDeadlineReached()) break
     let claimedForSend = false
     try {
       const attemptsSoFar = message.attempt_count ?? 0
@@ -641,14 +769,7 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
         continue
       }
 
-      const { data: claimed, error: claimError } = await supabaseAdmin
-        .from('messages')
-        .update({ status: 'queued' })
-        .eq('id', message.id)
-        .eq('status', 'pending')
-        .select('id')
-      if (claimError) throw new Error(claimError.message)
-      if (!claimed?.length) {
+      if (!(await claimPendingMessage(message.id))) {
         results.push({ id: message.id, cartId: message.cart_id, outcome: 'skipped', reason: 'already_claimed' })
         continue
       }
@@ -736,5 +857,5 @@ export async function processDueRetries({ limit = 25 } = {}): Promise<{
     }
   }
 
-  return { expired: expiredCartIds.length, results }
+  return { expired: expiredCartIds.length, staleClaims, results }
 }

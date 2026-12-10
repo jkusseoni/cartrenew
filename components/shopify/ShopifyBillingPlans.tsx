@@ -3,7 +3,7 @@
 import { useState } from "react";
 
 import { brand } from "@/lib/brand";
-import { authFetch } from "@/lib/shopify/authFetch";
+import { authFetch, isShopifyRequestTimeout } from "@/lib/shopify/authFetch";
 import {
   SHOPIFY_BILLING_PLANS,
   type ShopifyBillingPlanId,
@@ -21,6 +21,13 @@ type Props = {
 
 const PLAN_ORDER: ShopifyBillingPlanId[] = ["starter", "growth", "scale"];
 
+/**
+ * Creating the Shopify subscription can take well over authFetch's 8s
+ * default. Timing out early lets the merchant click again while the first
+ * charge is still being created, so wait much longer.
+ */
+const SUBSCRIBE_TIMEOUT_MS = 60_000;
+
 export default function ShopifyBillingPlans({
   shop,
   host,
@@ -31,16 +38,21 @@ export default function ShopifyBillingPlans({
 }: Props) {
   const [loadingPlan, setLoadingPlan] = useState<ShopifyBillingPlanId | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A timed-out subscribe may still have created a charge: block further
+  // clicks until the merchant reloads and sees the real billing state.
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
 
   const isActive = (billingStatus ?? "").toLowerCase() === "active";
 
   const startSubscription = async (planId: ShopifyBillingPlanId) => {
+    if (loadingPlan || outcomeUnknown) return;
     setError(null);
     setLoadingPlan(planId);
 
     try {
       const res = await authFetch("/api/app/billing/subscribe", {
         method: "POST",
+        timeoutMs: SUBSCRIBE_TIMEOUT_MS,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ planId, host, shop }),
       });
@@ -55,7 +67,14 @@ export default function ShopifyBillingPlans({
       // to Shopify's charge approval screen.
       window.open(data.confirmationUrl, "_top");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Billing request failed");
+      if (isShopifyRequestTimeout(err)) {
+        setOutcomeUnknown(true);
+        setError(
+          "Shopify is taking longer than usual to create the subscription. Reload the app to check your plan before trying again."
+        );
+      } else {
+        setError(err instanceof Error ? err.message : "Billing request failed");
+      }
       setLoadingPlan(null);
     }
   };
@@ -142,7 +161,7 @@ export default function ShopifyBillingPlans({
               </p>
               <button
                 type="button"
-                disabled={busy || selected || setupPending}
+                disabled={busy || selected || setupPending || loadingPlan !== null || outcomeUnknown}
                 onClick={() => void startSubscription(planId)}
                 className="mt-4 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-black text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
               >

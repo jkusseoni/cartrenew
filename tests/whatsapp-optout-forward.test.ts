@@ -129,8 +129,9 @@ test("forward sends the original raw body and Meta signature", async (t) => {
     return new Response("{}", { status: 200 })
   }) as unknown as typeof fetch
 
-  await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl })
+  const ok = await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl })
 
+  assert.equal(ok, true)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].url, FORWARD_URL)
   assert.equal(calls[0].init.method, "POST")
@@ -142,24 +143,30 @@ test("forward sends the original raw body and Meta signature", async (t) => {
   assert.match(lines[0], /^\[whatsapp-webhook\] forward attempted status=200 duration_ms=\d+$/)
 })
 
-test("forward failures and timeouts are logged without phone numbers and never throw", async (t) => {
+test("forward failures and timeouts resolve false, are logged without phone numbers and never throw", async (t) => {
   const lines = captureLogs(t)
+  // AbortSignal.timeout's timer is unref'd; keep the loop alive until it fires.
+  const keepAlive = setInterval(() => {}, 1_000)
+  t.after(() => clearInterval(keepAlive))
   const raw = JSON.stringify(STOP)
 
   const rejecting = (async () => {
     throw new TypeError(`fetch failed for ${PHONE_DIGITS}`, { cause: { code: "ENOTFOUND" } })
   }) as unknown as typeof fetch
-  await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: rejecting })
+  assert.equal(await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: rejecting }), false)
 
   const non2xx = (async () => new Response("no", { status: 401 })) as unknown as typeof fetch
-  await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: non2xx })
+  assert.equal(await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: non2xx }), false)
 
   const hanging = ((_: string, init: RequestInit) =>
     new Promise((_, reject) => {
       init.signal?.addEventListener("abort", () => reject(init.signal?.reason))
     })) as unknown as typeof fetch
   const started = Date.now()
-  await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: hanging, timeoutMs: 30 })
+  assert.equal(
+    await forwardOptOutWebhook({ url: FORWARD_URL, rawBody: raw, signature: "sha256=abc", fetchImpl: hanging, timeoutMs: 30 }),
+    false
+  )
   assert.ok(Date.now() - started < 2_000, "timeout cuts the request")
 
   assert.match(lines[0], /forward attempted error=TypeError cause=ENOTFOUND duration_ms=/)
@@ -172,6 +179,9 @@ test("forward failures and timeouts are logged without phone numbers and never t
 // stubbed before the route loads; the Pingza forward target can accept,
 // reject or hang. Console output is captured per call.
 const CHILD = `
+  // AbortSignal.timeout's timer is unref'd; keep the child alive while the
+  // route awaits a hanging forward. Cleared after the scenario.
+  const keepAlive = setInterval(() => {}, 1000)
   const crypto = await import("node:crypto")
   const requests = []
   const logs = []
@@ -233,7 +243,7 @@ const CHILD = `
 `
 
 function runChild(appName: string, script: string, env: Record<string, string> = {}) {
-  const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `${CHILD}\n${script}`], {
+  const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `${CHILD}\n${script}\nclearInterval(keepAlive)`], {
     cwd: root,
     env: {
       ...process.env,
@@ -264,7 +274,7 @@ function assertPiiFree(name: string, result: CallResult) {
 
 const hasLog = (result: CallResult, pattern: RegExp) => result.logs.some((l) => pattern.test(l))
 
-test("CartRenew route: forwards STOP only, response identical with or without forwarding", () => {
+test("CartRenew route: awaits the STOP forward and returns 500 only when it fails", () => {
   const out = runChild(
     "CartRenew",
     `
@@ -286,11 +296,12 @@ test("CartRenew route: forwards STOP only, response identical with or without fo
 
       globalThis.__forwardMode = "reject"
       const rejected = await call(stop)
+      const statusRejected = await call(statusOnly)
 
       globalThis.__forwardMode = "hang"
       const hanging = await call(stop)
 
-      console.log("RESULT:" + JSON.stringify({ unset, forwarded, template, metaRaw, normalMsg, statusMsg, again, rejected, hanging }))
+      console.log("RESULT:" + JSON.stringify({ unset, forwarded, template, metaRaw, normalMsg, statusMsg, again, rejected, statusRejected, hanging }))
     `
   )
 
@@ -307,7 +318,7 @@ test("CartRenew route: forwards STOP only, response identical with or without fo
     assert.equal(fwd.headers[OPT_OUT_FORWARDED_HEADER], "1")
     assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] signature verified=true forwarded=false$/), name)
     assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] opt-out keyword detected=true$/), name)
-    assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] forward scheduled via=(after|detached)$/), name)
+    assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] forward awaited reason=opt_out$/), name)
     assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] forward attempted status=200 duration_ms=\d+$/), name)
   }
   assert.ok(hasLog(out.forwarded, /^\[whatsapp-webhook\] inbound message received \(type=text, reply=false\)$/))
@@ -316,24 +327,36 @@ test("CartRenew route: forwards STOP only, response identical with or without fo
   assert.equal(out.normalMsg.forwards.length, 0, "normal message")
   assert.ok(hasLog(out.normalMsg, /opt-out keyword detected=false$/))
   assert.ok(hasLog(out.normalMsg, /forward skipped reason=no_opt_out_keyword$/))
-  assert.equal(out.statusMsg.forwards.length, 0, "status update")
-  assert.equal(
-    hasLog(out.statusMsg, /inbound message|keyword detected|forward (scheduled|skipped|attempted)/),
-    false,
-    "status update stays quiet"
-  )
+  // Since #91 a status for a wamid CartRenew doesn't own goes to Pingza,
+  // best-effort after the response: its failure never fails the webhook.
+  assert.equal(out.statusMsg.status, 200, "status update")
+  assert.equal(out.statusMsg.forwards.length, 1, "unknown status is forwarded")
+  assert.ok(hasLog(out.statusMsg, /^\[whatsapp-webhook\] forward scheduled via=(after|detached) unknown_message=1$/))
+  assert.equal(hasLog(out.statusMsg, /inbound message|keyword detected|forward awaited/), false)
+  assert.equal(out.statusRejected.status, 200, "failed status forward still acknowledged")
+  assert.equal(out.statusRejected.body.success, true)
+  assert.equal(out.statusRejected.forwards.length, 1)
   assert.equal(out.again.forwards.length, 0, "already-forwarded request")
   assert.ok(hasLog(out.again, /forward skipped reason=already_forwarded$/))
 
-  for (const name of ["forwarded", "template", "metaRaw", "rejected", "hanging"]) {
+  for (const name of ["forwarded", "template", "metaRaw"]) {
     assert.equal(out[name].status, out.unset.status, name)
     assert.deepEqual(out[name].body, out.unset.body, `${name}: response body unchanged`)
+  }
+  for (const name of ["forwarded", "template", "metaRaw", "rejected", "hanging"]) {
     assert.equal(out[name].suppressionWrites, 0, `${name}: CartRenew records nothing`)
   }
-  assert.equal(out.rejected.forwards.length, 1)
+  // A failed opt-out forward must not be acknowledged, or Meta never retries.
+  for (const name of ["rejected", "hanging"]) {
+    assert.equal(out[name].status, 500, name)
+    assert.equal(out[name].body.success, false, name)
+    assert.equal(out[name].body.forward_failed, true, name)
+    assert.equal(out[name].forwards.length, 1, name)
+    assert.ok(hasLog(out[name], /^\[whatsapp-webhook\] opt-out forward failed; returning 500 so Meta retries$/), name)
+  }
   assert.ok(hasLog(out.rejected, /^\[whatsapp-webhook\] forward attempted error=TypeError duration_ms=\d+$/))
-  assert.equal(out.hanging.forwards.length, 1)
-  assert.ok(out.hanging.ms < 1_000, "response does not wait for the forward")
+  assert.ok(hasLog(out.hanging, /^\[whatsapp-webhook\] forward attempted error=TimeoutError duration_ms=\d+$/))
+  assert.ok(out.hanging.ms < 10_000, "the forward is bounded by its timeout")
 
   for (const [name, result] of Object.entries(out)) assertPiiFree(name, result as CallResult)
 })

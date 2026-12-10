@@ -8,6 +8,14 @@ import { redactSecrets } from "@/lib/services/redact-secrets";
 
 const MAX_CARTS_PER_RUN = 25;
 const MAX_RETRIES_PER_RUN = 25;
+/**
+ * No new cart/message is claimed after this many ms, leaving ~15s of
+ * maxDuration (60s) for the send already in flight and the final writes.
+ * Graph sends normally take well under a second; only a send that hits the
+ * full 20s Graph timeout right at the deadline can still outlive the
+ * function, and its row is left 'queued' for the stale-claim sweep.
+ */
+const RUN_BUDGET_MS = 45_000;
 
 /**
  * GET /api/cart-recovery — Vercel cron worker (see vercel.json).
@@ -17,8 +25,8 @@ const MAX_RETRIES_PER_RUN = 25;
  * /api/webhooks/shopify, which writes Supabase `abandoned_carts`.
  *
  * Each run (see lib/services/recovery-dispatch.ts):
- *   1. retries `messages` rows stuck in pending past next_retry_at (capped,
- *      then failed);
+ *   1. fails `messages` rows stuck in queued > 15 min ('stale_claim'), then
+ *      retries rows in pending past next_retry_at (capped, then failed);
  *   2. sends the first reminder for recent pending carts never attempted.
  * Carts are marked 'messaged' only after the Graph API accepts a send.
  */
@@ -40,7 +48,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const { hasWhatsAppCredentials } = await import("@/lib/services/whatsapp-meta");
-    const { processDueRetries, processFirstAttempts } = await import(
+    const { processDueRetries, processFirstAttempts, withRecoveryRunDeadline } = await import(
       "@/lib/services/recovery-dispatch"
     );
 
@@ -56,14 +64,20 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const retries = await processDueRetries({ limit: MAX_RETRIES_PER_RUN });
-    const firstAttempts = await processFirstAttempts({ limit: MAX_CARTS_PER_RUN });
+    const deadlineAt = startedAt + RUN_BUDGET_MS;
+    const { retries, firstAttempts } = await withRecoveryRunDeadline(deadlineAt, async () => {
+      const retries = await processDueRetries({ limit: MAX_RETRIES_PER_RUN });
+      const firstAttempts =
+        Date.now() < deadlineAt ? await processFirstAttempts({ limit: MAX_CARTS_PER_RUN }) : [];
+      return { retries, firstAttempts };
+    });
     const all = [...retries.results, ...firstAttempts];
     const count = (outcome: string) => all.filter((result) => result.outcome === outcome).length;
 
     const summary = {
       success: true,
       expiredRetries: retries.expired,
+      staleClaims: retries.staleClaims,
       retried: retries.results.length,
       firstAttempts: firstAttempts.length,
       sent: count("sent"),

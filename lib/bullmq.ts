@@ -1,7 +1,7 @@
-import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import { Queue, UnrecoverableError, Worker, type ConnectionOptions } from 'bullmq';
 import IORedis from 'ioredis';
 import { prisma } from '@/lib/prisma';
-import { sendWhatsAppMessage } from '@/lib/services/whatsapp-meta';
+import { sendWhatsAppMessage, whatsAppTemplateLanguage } from '@/lib/services/whatsapp-meta';
 
 // Next.js hot-reloads se multiple connections aur workers create hone se bachne ke liye global initialization
 const globalForRedis = global as unknown as {
@@ -54,12 +54,16 @@ if (!globalForRedis.whatsappWorker) {
       try {
         const result = await sendWhatsAppMessage(phoneNumber, {
           templateName,
-          languageCode: messagePayload?.languageCode || 'en',
+          languageCode: messagePayload?.languageCode || whatsAppTemplateLanguage(),
           bodyVariables,
         });
 
         if (!result.success) {
           console.error(`❌ [BullMQ] Meta WhatsApp API error for Job ${job.id}:`, result.error);
+          if (result.outcomeUnknown) {
+            // Meta may have accepted it; a BullMQ retry could send a duplicate.
+            throw new UnrecoverableError(result.error || 'WhatsApp send outcome unknown');
+          }
           throw new Error(result.error || 'Meta API request failed');
         }
 

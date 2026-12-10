@@ -16,6 +16,7 @@ import { legacyCommerceRouteEnabled } from '@/lib/privacy/legacy-commerce'
 import { supabaseAdmin } from '@/lib/supabase'
 import { maskPhone, toE164 } from '@/lib/phone'
 import { triggerWhatsAppRecoveryForCart } from '@/lib/services/messaging'
+import { claimCartForFirstAttempt } from '@/lib/services/recovery-dispatch'
 import { evaluateTrialCap, resolveFreeMessageLimit } from '@/lib/woocommerce/trial-cap'
 
 export const dynamic = 'force-dynamic'
@@ -232,6 +233,36 @@ export async function POST(req: NextRequest) {
       reason: normalizedPhone.reason,
       phone: maskPhone(phone_number),
     })
+  }
+
+  // --- 2c. Atomic claim ---------------------------------------------------
+  // The checks above are read-then-act: two concurrent POSTs for the same
+  // cart, or a POST racing the cart-recovery cron, could both get here. Only
+  // the request that wins the claim (the same one the cron uses) dispatches.
+  let claimed: boolean
+  try {
+    claimed = await claimCartForFirstAttempt(cartId)
+  } catch (err) {
+    console.error('CartRenew WooCommerce: failed to claim abandoned cart', err)
+    return NextResponse.json({ error: 'Failed to claim cart.' }, { status: 500 })
+  }
+  if (!claimed) {
+    return NextResponse.json({ status: 'already_sent' }, { status: 200 })
+  }
+
+  // The winner of an earlier claim may already have sent (the claim goes
+  // stale after 15 min, but the cart keeps its message row).
+  const { data: claimedMessages, error: claimedMessagesError } = await supabaseAdmin
+    .from('messages')
+    .select('id')
+    .eq('cart_id', cartId)
+    .limit(1)
+  if (claimedMessagesError) {
+    console.error('CartRenew WooCommerce: message lookup after claim failed', claimedMessagesError)
+    return NextResponse.json({ error: 'Failed to claim cart.' }, { status: 500 })
+  }
+  if (claimedMessages?.length) {
+    return NextResponse.json({ status: 'retry_scheduled' }, { status: 202 })
   }
 
   // --- 3. Send the WhatsApp recovery message ----------------------------
