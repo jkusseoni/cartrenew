@@ -7,9 +7,34 @@ const AUTH_TIMEOUT_MS = 8_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000;
 
 export type AuthFetchOptions = RequestInit & {
-  /** Abort the request after this many ms. Defaults to 8000. */
+  /**
+   * Abort the request after this many ms. Defaults to 8000. Mutations that
+   * are unsafe to repeat (e.g. billing subscribe) should pass a long timeout
+   * and treat ShopifyRequestTimeoutError as "outcome unknown", not "failed".
+   */
   timeoutMs?: number;
 };
+
+/**
+ * Thrown only when authFetch's own timer aborted the request. The request may
+ * still complete on the server, so callers must not offer a blind retry.
+ * A caller-supplied signal aborting rethrows the original error instead.
+ */
+export class ShopifyRequestTimeoutError extends Error {
+  readonly timedOut = true;
+
+  constructor(readonly timeoutMs: number) {
+    super("Shopify request timed out");
+    this.name = "ShopifyRequestTimeoutError";
+  }
+}
+
+export function isShopifyRequestTimeout(error: unknown): error is ShopifyRequestTimeoutError {
+  return (
+    error instanceof ShopifyRequestTimeoutError ||
+    (typeof error === "object" && error !== null && (error as { timedOut?: unknown }).timedOut === true)
+  );
+}
 
 type ShopifyIdTokenWindow = Window & {
   shopify?: {
@@ -72,7 +97,11 @@ export async function authFetch(
   const abortFromCaller = () => controller.abort();
   options.signal?.addEventListener("abort", abortFromCaller);
 
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   try {
     return await fetch(url, {
@@ -81,8 +110,8 @@ export async function authFetch(
       signal: controller.signal,
     });
   } catch (error) {
-    if (controller.signal.aborted) {
-      throw new Error("Shopify request timed out");
+    if (timedOut) {
+      throw new ShopifyRequestTimeoutError(timeoutMs);
     }
     throw error;
   } finally {

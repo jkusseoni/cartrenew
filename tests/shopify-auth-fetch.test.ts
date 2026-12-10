@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 
-import { authFetch } from "../lib/shopify/authFetch"
+import { authFetch, isShopifyRequestTimeout, ShopifyRequestTimeoutError } from "../lib/shopify/authFetch"
 
 type FetchInit = RequestInit & { timeoutMs?: number }
 
@@ -87,4 +87,35 @@ test("authFetch honours timeoutMs and doesn't pass it to fetch", async (t) => {
   t.mock.timers.tick(1)
   await flush()
   assert.equal(state.error, "Shopify request timed out")
+})
+
+test("a timeout rejects with a distinguishable ShopifyRequestTimeoutError", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  installBrowser(t)
+
+  let caught: unknown
+  const done = authFetch("/api/app/billing/subscribe", { method: "POST", timeoutMs: 60_000 }).catch((e) => {
+    caught = e
+  })
+  await flush()
+  t.mock.timers.tick(60_000)
+  await done
+  assert.ok(caught instanceof ShopifyRequestTimeoutError)
+  assert.equal(isShopifyRequestTimeout(caught), true)
+  assert.equal((caught as ShopifyRequestTimeoutError).timeoutMs, 60_000)
+})
+
+test("a caller abort is not reported as a timeout", async (t) => {
+  installBrowser(t)
+  const caller = new AbortController()
+
+  let caught: unknown
+  const done = authFetch("/api/app/dashboard", { signal: caller.signal }).catch((e) => {
+    caught = e
+  })
+  await flush()
+  caller.abort()
+  await done
+  assert.ok(caught instanceof Error)
+  assert.equal(isShopifyRequestTimeout(caught), false)
 })
