@@ -354,6 +354,64 @@ export async function getActiveAppSubscriptions(shop: string, accessToken: strin
   return payload.data?.currentAppInstallation?.activeSubscriptions ?? [];
 }
 
+const APP_SUBSCRIPTION_BY_ID_QUERY = `
+  query AppSubscriptionById($id: ID!) {
+    node(id: $id) {
+      ... on AppSubscription {
+        id
+        name
+        status
+      }
+    }
+  }
+`;
+
+type AppSubscriptionByIdPayload = {
+  data?: { node?: { id?: string; name?: string; status?: string } | null };
+  errors?: Array<{ message: string }>;
+};
+
+/** `charge_id` from Shopify's return URL → AppSubscription GID (digits only). */
+export function toAppSubscriptionGid(chargeId: string | null | undefined): string | null {
+  const trimmed = chargeId?.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+  return `gid://shopify/AppSubscription/${trimmed}`;
+}
+
+/**
+ * Look up one of this app's subscriptions on `shop` by charge id. The shop's
+ * own access token scopes the lookup, so a charge id from another shop (or a
+ * made-up one) returns null. Never throws.
+ */
+export async function getAppSubscriptionByChargeId(
+  shop: string,
+  accessToken: string,
+  chargeId: string | null | undefined
+): Promise<{ id: string; name: string; status: string } | null> {
+  const gid = toAppSubscriptionGid(chargeId);
+  if (!gid) return null;
+  try {
+    const payload = await shopifyAdminGraphql<AppSubscriptionByIdPayload>(
+      shop,
+      accessToken,
+      APP_SUBSCRIPTION_BY_ID_QUERY,
+      { id: gid }
+    );
+    const node = payload.data?.node;
+    if (payload.errors?.length || !node?.id || !node.status) return null;
+    return { id: node.id, name: node.name ?? "", status: node.status };
+  } catch {
+    return null;
+  }
+}
+
+/** Only Shopify's own DECLINED status for this shop's charge may mark a store declined. */
+export function isDeclinedSubscription(
+  subscription: { status: string } | null | undefined
+): boolean {
+  return subscription?.status?.toUpperCase() === "DECLINED";
+}
+
 export function mapShopifyStatusToBillingStatus(status: string): BillingStatus {
   switch (status.toUpperCase()) {
     case "ACTIVE":

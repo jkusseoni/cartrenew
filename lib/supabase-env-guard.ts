@@ -28,8 +28,9 @@ function normalizeHost(url: string): string {
 }
 
 /**
- * Block when a non-default brand runs on Vercel preview/development with the
- * production Supabase hostname. Production and unset VERCEL_ENV (local) pass.
+ * Block when a non-default brand runs on Vercel preview/development without a
+ * canonical production host or with that host configured. Production and
+ * unset VERCEL_ENV (local) pass.
  */
 export function assertPingzaPreviewNotOnProductionSupabase(
   input: SupabaseEnvGuardInput
@@ -49,8 +50,11 @@ export function assertPingzaPreviewNotOnProductionSupabase(
   const productionHost = normalizeHost(input.productionUrl ?? "")
   if (!productionHost) {
     return {
-      ok: true,
-      skipped: "production_url_unset",
+      ok: false,
+      reason:
+        `Pingza ${env} deployment cannot verify Supabase environment isolation because ` +
+        `PINGZA_PRODUCTION_SUPABASE_URL is missing. Set it to the production Supabase URL ` +
+        `for this environment (and point NEXT_PUBLIC_SUPABASE_URL at a non-production project).`,
     }
   }
 
@@ -64,8 +68,9 @@ export function assertPingzaPreviewNotOnProductionSupabase(
       ok: false,
       reason:
         `Pingza ${env} deployment is configured with the production Supabase host ` +
-        `(${productionHost}). Set NEXT_PUBLIC_SUPABASE_URL (and keys) to a non-production ` +
-        `project, or unset PINGZA_PRODUCTION_SUPABASE_URL only after fixing Preview env.`,
+        `(${productionHost}). Point NEXT_PUBLIC_SUPABASE_URL (and keys) for this environment ` +
+        `at a non-production Supabase project. Keep PINGZA_PRODUCTION_SUPABASE_URL set: the ` +
+        `guard needs it and fails closed without it.`,
     }
   }
 
