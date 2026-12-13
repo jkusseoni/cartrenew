@@ -25,6 +25,8 @@ const FALLBACK_USER_KEY = "guest";
 export function useTrialBilling(): TrialBillingState {
   const { user, isLoaded } = useUser();
   const userId = user?.id ?? FALLBACK_USER_KEY;
+  // publicMetadata can only be changed from Clerk's backend/dashboard, not by the user.
+  const isAdmin = user?.publicMetadata?.role === "admin";
   const [snapshotVersion, setSnapshotVersion] = useState(0);
 
   useEffect(() => {
@@ -48,7 +50,7 @@ export function useTrialBilling(): TrialBillingState {
     }
 
     const snapshot = readMockBillingSnapshot(userId) ?? ensureMockTrialStarted(userId);
-    const gate = mockBillingMiddlewareGate(snapshot);
+    const gate = mockBillingMiddlewareGate(snapshot, new Date(), { isAdmin });
     void snapshotVersion;
 
     return {
@@ -57,5 +59,5 @@ export function useTrialBilling(): TrialBillingState {
       gateBlocked: !gate.allowed,
       gateReason: gate.reason,
     };
-  }, [isLoaded, userId, snapshotVersion]);
+  }, [isLoaded, userId, isAdmin, snapshotVersion]);
 }
