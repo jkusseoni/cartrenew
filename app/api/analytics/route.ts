@@ -4,6 +4,12 @@ export const runtime = 'nodejs'
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
+import {
+  LIVE_FEED_LIMIT,
+  toLiveFeedItem,
+  type AbandonedCartFeedRow,
+  type LiveFeedItem,
+} from '@/lib/analytics/live-feed'
 
 const ANALYTICS_COLUMNS =
   'date,carts_created,messages_sent,messages_delivered,messages_read,carts_recovered,revenue_recovered'
@@ -24,18 +30,9 @@ type LanguageMetric = {
   revenue: number
 }
 
-type LiveFeedItem = {
-  id: string
-  customerName: string
-  cartValue: number
-  status: string
-  createdAt: string
-  channel: string
-  itemsSummary?: string
-}
-
-// 🌟 सेफ़ फॉलबैक मॉक डेटा (अगर डेटाबेस कनेक्ट न हो तो फ्रंटएंड को बचाने के लिए)
-const FALLBACK_ANALYTICS = {
+// Sample data for local development only. Never sent to real merchants:
+// in production, no store / DB error returns an empty payload instead.
+const DEV_SAMPLE_ANALYTICS = {
   daily: [
     { date: "2026-07-01", carts_created: 10, messages_sent: 10, messages_delivered: 9, messages_read: 8, carts_recovered: 3, revenue_recovered: 1500 },
     { date: "2026-07-02", carts_created: 15, messages_sent: 15, messages_delivered: 14, messages_read: 12, carts_recovered: 5, revenue_recovered: 2500 },
@@ -59,6 +56,43 @@ const FALLBACK_ANALYTICS = {
     { id: "2", customerName: "Ananya Iyer", cartValue: 1500, status: "MESSAGED", createdAt: new Date().toISOString(), channel: "WHATSAPP", itemsSummary: "2 Items (Shoes x1...)" }
   ]
 };
+
+const EMPTY_TOTALS = {
+  totalAbandoned: 0,
+  messagesSent: 0,
+  recoveredRevenue: 0,
+  recoveredRate: 0,
+  deliveredRate: 0,
+  readRate: 0,
+}
+
+function noStorePayload(extra: Record<string, unknown> = {}) {
+  if (process.env.NODE_ENV === 'development') {
+    return { ...DEV_SAMPLE_ANALYTICS, storeConnected: false, sample: true, ...extra }
+  }
+  return {
+    daily: [],
+    totals: EMPTY_TOTALS,
+    languageData: [] as LanguageMetric[],
+    liveFeed: [] as LiveFeedItem[],
+    storeConnected: false,
+    ...extra,
+  }
+}
+
+async function loadLiveFeed(storeId: string): Promise<LiveFeedItem[]> {
+  const { data, error } = await supabaseAdmin
+    .from('abandoned_carts')
+    .select('id, customer_name, cart_value, status, created_at, items')
+    .eq('store_id', storeId)
+    .order('created_at', { ascending: false })
+    .limit(LIVE_FEED_LIMIT)
+  if (error) {
+    console.warn('[api/analytics] abandoned_carts query failed:', error.message)
+    return []
+  }
+  return ((data ?? []) as AbandonedCartFeedRow[]).map(toLiveFeedItem)
+}
 
 function computeTotals(daily: DailyRow[]) {
   const totals = daily.reduce(
@@ -146,6 +180,8 @@ export async function GET(request: NextRequest) {
         daily = (analyticsData ?? []) as DailyRow[]
       }
 
+      const liveFeed = store?.id ? await loadLiveFeed(store.id) : []
+
       if (daily.length > 0) {
         const calculatedTotals = computeTotals(daily)
         return NextResponse.json({
@@ -159,7 +195,8 @@ export async function GET(request: NextRequest) {
             readRate: calculatedTotals.readRate,
           },
           languageData: [] as LanguageMetric[],
-          liveFeed: [] as LiveFeedItem[],
+          liveFeed,
+          storeConnected: true,
         })
       }
 
@@ -167,27 +204,21 @@ export async function GET(request: NextRequest) {
       if (store?.id) {
         return NextResponse.json({
           daily: [],
-          totals: {
-            totalAbandoned: 0,
-            messagesSent: 0,
-            recoveredRevenue: 0,
-            recoveredRate: 0,
-            deliveredRate: 0,
-            readRate: 0,
-          },
+          totals: EMPTY_TOTALS,
           languageData: [],
-          liveFeed: [],
+          liveFeed,
           storeConnected: true,
         })
       }
     } catch (dbError) {
-      console.warn('[api/analytics] Database query failed, using safe fallback:', dbError)
+      console.warn('[api/analytics] Database query failed, returning empty analytics:', dbError)
+      return NextResponse.json(noStorePayload({ error: 'analytics_unavailable' }), { status: 200 })
     }
 
-    // No store / DB error: demo fallback so local UI stays interactive.
-    return NextResponse.json({ ...FALLBACK_ANALYTICS, storeConnected: false }, { status: 200 })
+    // No store connected to this account yet: empty payload (sample data only in local dev).
+    return NextResponse.json(noStorePayload(), { status: 200 })
   } catch (error) {
     console.error('[api/analytics] Unexpected critical error:', error)
-    return NextResponse.json({ ...FALLBACK_ANALYTICS, storeConnected: false }, { status: 200 })
+    return NextResponse.json(noStorePayload({ error: 'analytics_unavailable' }), { status: 200 })
   }
 }
