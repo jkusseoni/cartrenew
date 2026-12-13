@@ -43,6 +43,7 @@ const SUPABASE_SQL_MIGRATIONS = [
   "db/migrations/2026-10-09-shopify-expiring-offline-tokens.sql",
   "db/migrations/2026-10-29-stores-message-cap-override.sql",
   "db/migrations/2026-10-29-woocommerce-plugin-feedback.sql",
+  "db/migrations/2026-12-10-messages-processing-started-at.sql",
 ] as const;
 
 function run(command: string) {

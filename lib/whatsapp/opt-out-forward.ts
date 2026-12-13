@@ -130,7 +130,10 @@ export function statusForwardDecision({
   return target
 }
 
-/** POST the original body and signature. Never throws; logs carry no phone numbers. */
+/**
+ * POST the original body and signature. Resolves true only on a 2xx from
+ * Pingza. Never throws; logs carry no phone numbers.
+ */
 export async function forwardOptOutWebhook({
   url,
   rawBody,
@@ -143,7 +146,7 @@ export async function forwardOptOutWebhook({
   signature: string
   fetchImpl?: typeof fetch
   timeoutMs?: number
-}): Promise<void> {
+}): Promise<boolean> {
   const started = Date.now()
   try {
     const res = await fetchImpl(url, {
@@ -161,6 +164,7 @@ export async function forwardOptOutWebhook({
     } duration_ms=${Date.now() - started}`
     if (res.ok) console.log(line)
     else console.error(line)
+    return res.ok
   } catch (error) {
     const name = error instanceof Error ? error.name : 'Error'
     const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code
@@ -168,14 +172,16 @@ export async function forwardOptOutWebhook({
     console.error(
       `${WEBHOOK_LOG_PREFIX} forward attempted error=${name}${cause} duration_ms=${Date.now() - started}`
     )
+    return false
   }
 }
 
 /**
  * Run after the response via next/server after(). Outside a request scope it
- * runs detached, which a serverless platform may cut short.
+ * runs detached, which a serverless platform may cut short. Only for
+ * best-effort work (status forwards); opt-out forwards are awaited.
  */
-export function runAfterResponse(task: () => Promise<void>): 'after' | 'detached' {
+export function runAfterResponse(task: () => Promise<unknown>): 'after' | 'detached' {
   try {
     after(task)
     return 'after'

@@ -3,6 +3,7 @@
  */
 
 import { e164ToWhatsAppRecipient, toE164 } from '@/lib/phone'
+import { whatsAppTemplateLanguage } from '@/lib/services/whatsapp-meta'
 
 export type ProviderSendResult = {
   success: boolean
@@ -94,7 +95,7 @@ export async function sendMessageViaMetaWhatsApp(msg: ProviderMessage): Promise<
           type: 'template',
           template: {
             name: templateName,
-            language: { code: process.env.WHATSAPP_TEMPLATE_LANG || 'en' },
+            language: { code: whatsAppTemplateLanguage() },
             components: [
               {
                 type: 'body',
