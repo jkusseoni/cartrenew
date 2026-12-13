@@ -68,11 +68,29 @@ export function evaluateTrialAccess(
   };
 }
 
+export const ADMIN_PLAN_LABEL = "Admin access";
+
+export type BillingGateOptions = {
+  /** True only for Clerk users with publicMetadata.role === "admin". */
+  isAdmin?: boolean;
+};
+
 /** Mock billing gate — mirrors what production middleware would enforce. */
 export function mockBillingMiddlewareGate(
   snapshot: TrialBillingSnapshot,
-  now = new Date()
+  now = new Date(),
+  options: BillingGateOptions = {}
 ): { allowed: boolean; reason?: string; access: TrialAccessResult } {
+  if (options.isAdmin) {
+    // Admins (the CartRenew owner/team) never see the trial lock, whatever
+    // their stored trial snapshot says. Merchants are unaffected.
+    const access = evaluateTrialAccess(
+      { ...snapshot, subscriptionStatus: "PAID", plan_type: "starter" },
+      now
+    );
+    return { allowed: true, access: { ...access, planLabel: ADMIN_PLAN_LABEL } };
+  }
+
   const access = evaluateTrialAccess(snapshot, now);
 
   if (access.isWorkspaceBlocked) {
