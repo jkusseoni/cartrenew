@@ -158,6 +158,9 @@ export async function GET(request: NextRequest) {
         .from('stores')
         .select('id')
         .eq('clerk_user_id', userId)
+        // A merchant may have linked more than one store; show the newest.
+        .order('created_at', { ascending: false })
+        .limit(1)
         .maybeSingle()
 
       if (storeError) throw new Error(storeError.message)

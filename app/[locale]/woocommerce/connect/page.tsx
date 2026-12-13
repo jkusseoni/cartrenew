@@ -1,7 +1,10 @@
 "use client";
 
 import { useState } from "react";
+import { useAuth } from "@clerk/nextjs";
 import { notFound } from "next/navigation";
+
+import LinkStoreForm from "@/components/woocommerce/LinkStoreForm";
 
 import { Link } from "@/i18n/routing";
 import { brand } from "@/lib/brand";
@@ -17,6 +20,7 @@ const PLUGIN_DOWNLOAD_URL =
 type Credentials = {
   store_id: string;
   api_key: string;
+  linked_to_account: boolean;
 };
 
 function CopyButton({ value, label }: { value: string; label: string }) {
@@ -97,6 +101,8 @@ export default function WooCommerceConnectPage() {
   const [error, setError] = useState<string | null>(null);
   const [existingStoreId, setExistingStoreId] = useState<string | null>(null);
   const [credentials, setCredentials] = useState<Credentials | null>(null);
+  const { isSignedIn, isLoaded } = useAuth();
+  const signedIn = Boolean(isLoaded && isSignedIn);
   if (!legacyCommerceRouteEnabled(brand.isDefault)) notFound();
 
   const handleGenerate = async (e: React.FormEvent) => {
@@ -119,13 +125,14 @@ export default function WooCommerceConnectPage() {
       const json = (await res.json().catch(() => null)) as {
         store_id?: string;
         api_key?: string;
+        linked_to_account?: boolean;
         error?: string;
       } | null;
 
       if (res.status === 409 && json?.store_id) {
         setExistingStoreId(json.store_id);
         setError(
-          "This site is already registered. Use your existing Store ID in the plugin — the API key is not shown again."
+          "This site is already registered. Use your existing Store ID in the plugin, and link it to your account below with the API key from the plugin settings."
         );
         return;
       }
@@ -135,7 +142,11 @@ export default function WooCommerceConnectPage() {
         return;
       }
 
-      setCredentials({ store_id: json.store_id, api_key: json.api_key });
+      setCredentials({
+        store_id: json.store_id,
+        api_key: json.api_key,
+        linked_to_account: Boolean(json.linked_to_account),
+      });
       setStep(2);
     } catch {
       setError("Network error. Check your connection and try again.");
@@ -183,7 +194,7 @@ export default function WooCommerceConnectPage() {
         </div>
 
         <p className="hidden lg:block text-[10px] text-neutral-600 font-mono pt-4 border-t border-neutral-900">
-          Public onboarding — no login required
+          Sign in first so your store shows on your dashboard
         </p>
       </aside>
 
@@ -204,6 +215,21 @@ export default function WooCommerceConnectPage() {
           <form onSubmit={(e) => void handleGenerate(e)} className="space-y-5">
             <div className="rounded-2xl border border-neutral-800 bg-neutral-950/60 p-5 sm:p-6 space-y-4">
               <h2 className="text-sm font-black text-white">Connect your WooCommerce store</h2>
+              {isLoaded ? (
+                signedIn ? (
+                  <p className="text-xs text-neutral-400">
+                    This store will be linked to the account you’re signed in with.
+                  </p>
+                ) : (
+                  <p className="text-xs text-amber-200/90">
+                    You’re not signed in.{" "}
+                    <Link href="/sign-in" className="font-bold underline underline-offset-2">
+                      Sign in first
+                    </Link>{" "}
+                    so this store shows on your dashboard.
+                  </p>
+                )
+              ) : null}
 
               <label className="block space-y-1.5">
                 <span className="text-[11px] font-bold uppercase tracking-wide text-neutral-500">
@@ -268,6 +294,14 @@ export default function WooCommerceConnectPage() {
           </form>
         ) : null}
 
+        {step === 1 && isLoaded ? (
+          <LinkStoreForm
+            key={existingStoreId ?? "link"}
+            isSignedIn={signedIn}
+            initialStoreId={existingStoreId}
+          />
+        ) : null}
+
         {step === 2 && credentials ? (
           <div className="rounded-2xl border border-neutral-800 bg-neutral-950/60 p-5 sm:p-6 space-y-5">
             <div>
@@ -275,6 +309,16 @@ export default function WooCommerceConnectPage() {
               <p className="mt-1 text-xs text-amber-300/90">
                 Save the API key now — it will not be shown again.
               </p>
+              {credentials.linked_to_account ? (
+                <p className="mt-1 text-xs text-neutral-400">
+                  This store is linked to your account and will show on your dashboard.
+                </p>
+              ) : (
+                <p className="mt-1 text-xs text-neutral-400">
+                  This store isn’t linked to an account yet. After you sign in, come back to this
+                  page and link it with this Store ID and API key.
+                </p>
+              )}
             </div>
 
             <div className="space-y-3">

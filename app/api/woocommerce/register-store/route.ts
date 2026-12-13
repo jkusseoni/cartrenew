@@ -1,9 +1,11 @@
 import { randomBytes } from "crypto";
+import { auth } from "@clerk/nextjs/server";
 import { NextRequest, NextResponse } from "next/server";
 
 import { brand } from "@/lib/brand";
 import { legacyCommerceRouteEnabled } from "@/lib/privacy/legacy-commerce";
 import { supabaseAdmin } from "@/lib/supabase";
+import { unclaimedWooOwnerId } from "@/lib/woocommerce/store-owner";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -32,13 +34,15 @@ function normalizeSiteUrl(raw: string): string | null {
   }
 }
 
-function syntheticClerkUserId(siteUrl: string): string {
-  const slug = siteUrl
-    .replace(/^https?:\/\//, "")
-    .replace(/[^a-z0-9]+/gi, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80);
-  return `woo_${slug || "store"}`;
+/** Signed-in merchant, if any. The connect page is public, so this may be null. */
+async function signedInUserId(): Promise<string | null> {
+  try {
+    const session = await auth();
+    return session.userId ?? null;
+  } catch {
+    // clerkMiddleware is skipped in local dev, where auth() throws.
+    return null;
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -90,6 +94,7 @@ export async function POST(req: NextRequest) {
   }
 
   const apiKey = randomBytes(24).toString("hex");
+  const userId = await signedInUserId();
 
   const { data: inserted, error: insertError } = await supabaseAdmin
     .from("stores")
@@ -100,7 +105,9 @@ export async function POST(req: NextRequest) {
       store_name: storeName,
       api_key: apiKey,
       shopify_domain: null,
-      clerk_user_id: syntheticClerkUserId(siteUrl),
+      // Signed in: link straight to the merchant's account so the dashboard
+      // finds the store. Otherwise a placeholder owner until they link it.
+      clerk_user_id: userId ?? unclaimedWooOwnerId(siteUrl),
       billing_status: "pending",
     })
     .select("id")
@@ -128,5 +135,6 @@ export async function POST(req: NextRequest) {
   return NextResponse.json({
     store_id: inserted.id,
     api_key: apiKey,
+    linked_to_account: Boolean(userId),
   });
 }

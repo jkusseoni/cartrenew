@@ -202,14 +202,20 @@ export default function Dashboard({
                 ) : analytics.liveFeed.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="p-8 text-center text-neutral-500">
-                      <p>No abandoned carts yet. They will appear here as Shopify webhooks and recovery jobs run.</p>
+                      <p>
+                        {analytics.storeConnected === false
+                          ? 'No store is linked to this account yet. Connect your WooCommerce store, or link one you already set up.'
+                          : 'No abandoned carts yet. They will appear here when your store sends them.'}
+                      </p>
                       <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
-                        <Link
-                          href="/settings"
-                          className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-blue-500"
-                        >
-                          Connect Shopify Store
-                        </Link>
+                        {analytics.storeConnected !== false ? null : (
+                          <Link
+                            href="/woocommerce/connect"
+                            className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-blue-500"
+                          >
+                            Connect WooCommerce Store
+                          </Link>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleRefreshAnalytics()}

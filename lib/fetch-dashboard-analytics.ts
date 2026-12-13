@@ -21,6 +21,8 @@ export type DashboardAnalyticsPayload = {
   recoveredRate: number;
   languageData: LanguageMetric[];
   liveFeed: LiveFeedItem[];
+  /** false when no store is linked to this account; null when unknown (fetch failed). */
+  storeConnected: boolean | null;
 };
 
 export const EMPTY_DASHBOARD_ANALYTICS: DashboardAnalyticsPayload = {
@@ -30,6 +32,7 @@ export const EMPTY_DASHBOARD_ANALYTICS: DashboardAnalyticsPayload = {
   recoveredRate: 0,
   languageData: [],
   liveFeed: [],
+  storeConnected: null,
 };
 
 function getAnalyticsApiUrl(days = 30): string {
@@ -68,6 +71,7 @@ export async function fetchDashboardAnalytics(
       };
       languageData?: LanguageMetric[];
       liveFeed?: LiveFeedItem[];
+      storeConnected?: boolean;
     };
 
     return {
@@ -77,6 +81,7 @@ export async function fetchDashboardAnalytics(
       recoveredRate: data.totals?.recoveredRate ?? 0,
       languageData: data.languageData ?? [],
       liveFeed: data.liveFeed ?? [],
+      storeConnected: typeof data.storeConnected === "boolean" ? data.storeConnected : null,
     };
   } catch (error) {
     console.warn("Dashboard analytics fetch failed:", error);
