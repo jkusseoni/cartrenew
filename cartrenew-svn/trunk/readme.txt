@@ -3,7 +3,7 @@ Contributors: cartrenew
 Tags: woocommerce, abandoned cart, whatsapp, cart recovery, cart abandonment
 Requires at least: 6.0
 Tested up to: 7.1
-Stable tag: 0.1.4
+Stable tag: 0.1.5
 Requires PHP: 7.4
 Requires Plugins: woocommerce
 License: GPLv2 or later
@@ -50,6 +50,8 @@ Every day, 70% of WooCommerce carts are abandoned. WhatsApp recovery gets 90%+ o
 This plugin connects to CartRenew (https://www.cartrenew.com) to send abandoned-cart recovery messages via WhatsApp.
 
 It sends the following data when a cart is abandoned: store ID, cart contents (items and value), and the customer's phone number (only if they have opted in via the consent checkbox on the cart page).
+
+When a cart that was sent to CartRenew turns into a paid order, it also sends the store ID, that cart's ID, the order number, the order total and the currency, so CartRenew stops reminders for that cart and can show the recovered sale to the store owner. No customer details are sent with this report.
 
 This service is provided by CartRenew. [Terms of Service](https://www.cartrenew.com/terms) | [Privacy Policy](https://www.cartrenew.com/privacy)
 
@@ -101,6 +103,11 @@ Yes. CartRenew's consent-first design (explicit opt-in checkbox) and secure data
 3. CartRenew dashboard showing recovery analytics
 
 == Changelog ==
+= 0.1.5 =
+* Paid orders from carts that received a WhatsApp reminder are now reported to CartRenew, so recovered sales show on the CartRenew dashboard
+* Recognises a shopper who completes the order on another device, by matching the order's billing phone locally
+* Fixed the abandonment wait time for stores outside UTC: reminders went out at the wrong time (about 11 hours late for a store set to India time)
+
 = 0.1.4 =
 * Updated plugin name for guideline compliance
 * Added External services disclosure
@@ -122,6 +129,9 @@ Yes. CartRenew's consent-first design (explicit opt-in checkbox) and secure data
 * CartRenew API integration for WhatsApp message delivery
 
 == Upgrade Notice ==
+
+= 0.1.5 =
+Recovered sales now show on your CartRenew dashboard, and reminders go out on time for stores outside UTC.
 
 = 0.1.2 =
 Phone number formatting fix — upgrade recommended for stores with international customers.

@@ -62,4 +62,58 @@ class CartRenew_WC_API {
 
 		return true;
 	}
+
+	/**
+	 * Tells CartRenew that a cart it was sent has turned into a paid order, so
+	 * no more reminders go out and the sale shows on the merchant dashboard.
+	 * Sends only the store ID, the cart key CartRenew already has, the order
+	 * number and the order total. No customer details.
+	 */
+	public static function report_order( $cart_key, $order ) {
+		$settings = CartRenew_WC_Settings::get_settings();
+
+		if ( empty( $settings['store_id'] ) || empty( $settings['api_key'] ) ) {
+			return new WP_Error( 'cartrenew_not_configured', 'CartRenew store_id / api_key not set.' );
+		}
+
+		$endpoint = trailingslashit( $settings['api_base'] ) . 'order-completed';
+
+		$body = array(
+			'store_id'    => $settings['store_id'],
+			'cart_key'    => $cart_key,
+			'order_id'    => $order->get_id(),
+			'order_total' => (float) $order->get_total(),
+			'currency'    => $order->get_currency(),
+		);
+
+		$response = wp_remote_post(
+			$endpoint,
+			array(
+				'timeout' => 15,
+				'headers' => array(
+					'Content-Type'  => 'application/json',
+					'Authorization' => 'Bearer ' . $settings['api_key'],
+				),
+				'body'    => wp_json_encode( $body ),
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( $code < 200 || $code >= 300 ) {
+			return new WP_Error(
+				'cartrenew_api_error',
+				sprintf( 'CartRenew API returned HTTP %d', $code ),
+				array(
+					'status' => $code,
+					'body'   => wp_remote_retrieve_body( $response ),
+				)
+			);
+		}
+
+		return true;
+	}
 }
