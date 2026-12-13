@@ -8,6 +8,7 @@ import { summarizeCheckoutConsent } from '@/lib/email/checkout-consent-log'
 import { brand } from '@/lib/brand'
 import { shopifyCheckoutLog, tokenSuffix } from '@/lib/log-safe'
 import { extractCheckoutPhone, readCheckoutSmsMarketingConsent } from '@/lib/whatsapp/checkout-consent'
+import { preserveExistingCartFields } from '@/lib/shopify/abandoned-cart-update'
 import { supabaseAdmin } from '@/lib/supabase'
 import {
   getShopifyWebhookSecret,
@@ -427,7 +428,7 @@ async function upsertAbandonedCartRecord({
 
     const { data, error } = await supabaseAdmin
       .from('abandoned_carts')
-      .update(baseRow)
+      .update(preserveExistingCartFields(baseRow))
       .eq('id', existing.id)
       .select('id, status, customer_phone')
       .maybeSingle()

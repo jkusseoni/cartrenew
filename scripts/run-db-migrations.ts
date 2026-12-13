@@ -23,15 +23,26 @@ config();
 
 const ROOT = process.cwd();
 
-/** Supabase / Shopify tables — run after Prisma on every migrate. */
+/**
+ * Supabase / Shopify tables — run after Prisma on every migrate. All files are
+ * idempotent. The core schema goes first (later files alter its tables), then
+ * the rest in date order. Pingza-only files (2026-10-12 skipped status,
+ * 2026-10-17 access audit and SMS consent) are applied to the Pingza project
+ * separately and are deliberately not listed here.
+ */
 const SUPABASE_SQL_MIGRATIONS = [
   "db/migrations/2026-06-20-core-shopify-schema.sql",
   "db/migrations/2026-05-29-add-alerts-acknowledged.sql",
+  "db/migrations/2026-05-29-add-attempts-processing-and-alerts.sql",
+  "db/migrations/2026-05-29-add-webhook-ids-to-stores.sql",
   "db/migrations/2026-06-05-add-geo-delivery-metrics.sql",
+  "db/migrations/2026-07-09-shopify-billing-columns.sql",
   "db/migrations/2026-08-17-woocommerce-store-api-key.sql",
   "db/migrations/2026-08-22-woocommerce-store-platform.sql",
   "db/migrations/2026-10-02-whatsapp-send-failures.sql",
   "db/migrations/2026-10-09-shopify-expiring-offline-tokens.sql",
+  "db/migrations/2026-10-29-stores-message-cap-override.sql",
+  "db/migrations/2026-10-29-woocommerce-plugin-feedback.sql",
 ] as const;
 
 function run(command: string) {

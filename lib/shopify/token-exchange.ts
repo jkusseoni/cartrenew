@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/nextjs";
+import { after } from "next/server";
 
 import { brand } from "@/lib/brand";
 import { supabaseAdmin } from "@/lib/supabase";
@@ -12,6 +13,20 @@ import {
 } from "@/lib/shopify/access-token";
 import { findOrCreateMerchantByShopDomain } from "@/lib/shopify/merchant";
 import { registerShopifyWebhooks } from "@/lib/shopify/webhooks";
+
+/**
+ * Keep best-effort background work alive after the response is sent. The task
+ * is already running; after() tells the platform (e.g. Vercel) not to freeze
+ * the function until it settles. Outside a request scope (scripts, tests)
+ * after() throws, and the task simply runs on.
+ */
+function keepAliveAfterResponse(task: Promise<unknown>): void {
+  try {
+    after(task);
+  } catch {
+    // No request scope: nothing to extend.
+  }
+}
 
 export type ShopifyInstallResult =
   | {
@@ -82,18 +97,21 @@ export async function installShopifyStoreFromSessionToken(
   const accessToken = grant.accessToken;
   const tokenColumns = tokenGrantColumns(grant);
 
-  // Prisma is optional infra — never block the install response on it.
-  void findOrCreateMerchantByShopDomain(shop).catch((merchantError) => {
-    console.error(
-      "[token-exchange] merchant upsert failed (background):",
-      shop,
-      merchantError
-    );
-    Sentry.captureException(merchantError, {
-      tags: { area: "token-exchange", step: "prisma-merchant" },
-      extra: { shop },
-    });
-  });
+  // Prisma is optional infra — never block the install response on it, but
+  // keep the function alive until it finishes.
+  keepAliveAfterResponse(
+    findOrCreateMerchantByShopDomain(shop).catch((merchantError) => {
+      console.error(
+        "[token-exchange] merchant upsert failed (background):",
+        shop,
+        merchantError
+      );
+      Sentry.captureException(merchantError, {
+        tags: { area: "token-exchange", step: "prisma-merchant" },
+        extra: { shop },
+      });
+    })
+  );
 
   // Preserve existing clerk_user_id (e.g. standalone Clerk login). Only set the
   // synthetic webhook_* value when inserting a brand-new store row.
@@ -152,14 +170,24 @@ export async function installShopifyStoreFromSessionToken(
       .maybeSingle();
 
     if (insertError) {
-      // Race: another request inserted the same shop — treat as success.
+      // Race: another request (or a webhook) inserted this shop after our
+      // lookup, possibly without a token. Save the exchanged token on that
+      // row before reporting success; billing state is left as it is.
       if (insertError.code === "23505") {
-        const { data: raced } = await supabaseAdmin
+        const { data: raced, error: raceUpdateError } = await supabaseAdmin
           .from("stores")
-          .select("id")
+          .update(tokenColumns)
           .eq("shopify_domain", shop)
+          .select("id")
           .maybeSingle();
-        storeId = raced?.id;
+        if (raceUpdateError) {
+          console.error(
+            "[token-exchange] Failed to update concurrently inserted store",
+            raceUpdateError
+          );
+        } else {
+          storeId = raced?.id;
+        }
       }
       if (!storeId) {
         console.error("[token-exchange] Failed to insert store", insertError);
@@ -188,51 +216,54 @@ export async function installShopifyStoreFromSessionToken(
     };
   }
 
-  // Best-effort webhooks — do not hold the install response open.
-  void registerShopifyWebhooks(shop, accessToken)
-    .then(async (registered) => {
-      if (registered.length === 0) {
-        console.error(
-          "[token-exchange] webhook registration returned no topics (background):",
-          shop
-        );
-        Sentry.captureMessage(
-          "Shopify webhook registration returned no topics after install",
-          {
-            level: "error",
-            tags: { area: "token-exchange", step: "webhooks" },
+  // Best-effort webhooks — do not hold the install response open, but keep
+  // the function alive until registration finishes.
+  keepAliveAfterResponse(
+    registerShopifyWebhooks(shop, accessToken)
+      .then(async (registered) => {
+        if (registered.length === 0) {
+          console.error(
+            "[token-exchange] webhook registration returned no topics (background):",
+            shop
+          );
+          Sentry.captureMessage(
+            "Shopify webhook registration returned no topics after install",
+            {
+              level: "error",
+              tags: { area: "token-exchange", step: "webhooks" },
+              extra: { shop, storeId: committedStoreId },
+            }
+          );
+          return;
+        }
+        const { error: webhookUpdateError } = await supabaseAdmin
+          .from("stores")
+          .update({ webhook_ids: registered })
+          .eq("id", committedStoreId);
+        if (webhookUpdateError) {
+          console.error(
+            "[token-exchange] webhook_ids update failed (background):",
+            shop,
+            webhookUpdateError
+          );
+          Sentry.captureException(webhookUpdateError, {
+            tags: { area: "token-exchange", step: "webhook-ids" },
             extra: { shop, storeId: committedStoreId },
-          }
-        );
-        return;
-      }
-      const { error: webhookUpdateError } = await supabaseAdmin
-        .from("stores")
-        .update({ webhook_ids: registered })
-        .eq("id", committedStoreId);
-      if (webhookUpdateError) {
+          });
+        }
+      })
+      .catch((webhookError) => {
         console.error(
-          "[token-exchange] webhook_ids update failed (background):",
+          "[token-exchange] webhook registration failed (background):",
           shop,
-          webhookUpdateError
+          webhookError
         );
-        Sentry.captureException(webhookUpdateError, {
-          tags: { area: "token-exchange", step: "webhook-ids" },
+        Sentry.captureException(webhookError, {
+          tags: { area: "token-exchange", step: "webhooks" },
           extra: { shop, storeId: committedStoreId },
         });
-      }
-    })
-    .catch((webhookError) => {
-      console.error(
-        "[token-exchange] webhook registration failed (background):",
-        shop,
-        webhookError
-      );
-      Sentry.captureException(webhookError, {
-        tags: { area: "token-exchange", step: "webhooks" },
-        extra: { shop, storeId: committedStoreId },
-      });
-    });
+      })
+  );
 
   return {
     ok: true,

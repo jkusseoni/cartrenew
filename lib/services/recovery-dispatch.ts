@@ -380,25 +380,36 @@ async function cartHasMessageRow(cartId: string): Promise<boolean> {
   return (data?.length ?? 0) > 0
 }
 
+/** Upper bound on pending carts scanned per first-attempt run, in pages. */
+const FIRST_ATTEMPT_MAX_PAGES = 5
+
 /**
- * First send for recent pending carts that have never been attempted (no
- * messages row). Carts with an existing row are owned by the retry pass.
+ * One page of due pending carts (oldest first) minus carts that already have a
+ * messages row. CartRenew/WooCommerce carts can only be sent via WhatsApp, so
+ * the default brand skips phone-less carts in the query itself; Pingza keeps
+ * them because they may still have an email path.
  */
-export async function processFirstAttempts({ limit = 25 } = {}): Promise<RecoveryRunResult[]> {
-  const since = new Date(Date.now() - RECOVERY_SEND_MAX_AGE_MS).toISOString()
-  const { data: carts, error } = await supabaseAdmin
+async function loadFirstAttemptPage(
+  since: string,
+  offset: number,
+  pageSize: number
+): Promise<{ scanned: number; carts: CartRow[] }> {
+  let query = supabaseAdmin
     .from('abandoned_carts')
     .select(FIRST_ATTEMPT_CART_COLUMNS + CART_CONSENT_COLUMNS)
     .eq('status', 'pending')
     .gte('created_at', since)
     .or(dueRecoveryScheduleFilter())
+  if (brand.isDefault) query = query.not('customer_phone', 'is', null).neq('customer_phone', '')
+  const { data: carts, error } = await query
     .order('updated_at', { ascending: true })
-    .limit(limit * 4)
+    .order('id', { ascending: true })
+    .range(offset, offset + pageSize - 1)
 
   if (error) throw new Error(`pending cart query failed: ${error.message}`)
 
   const pending = (carts ?? []) as unknown as CartRow[]
-  if (pending.length === 0) return []
+  if (pending.length === 0) return { scanned: 0, carts: [] }
 
   const attempted = new Set<string>()
   for (const batch of chunk(pending.map((cart) => cart.id), IN_FILTER_CHUNK)) {
@@ -410,114 +421,144 @@ export async function processFirstAttempts({ limit = 25 } = {}): Promise<Recover
     for (const row of rows ?? []) attempted.add(row.cart_id as string)
   }
 
+  return { scanned: pending.length, carts: pending.filter((row) => !attempted.has(row.id)) }
+}
+
+/**
+ * First send for recent pending carts that have never been attempted (no
+ * messages row). Carts with an existing row are owned by the retry pass.
+ *
+ * `limit` caps carts that get a send attempt (or a terminal skip). Carts left
+ * pending as `skip_missing_phone` do not use a slot, and scanning continues
+ * past them (up to FIRST_ATTEMPT_MAX_PAGES pages) so a backlog of phone-less
+ * carts cannot starve newer sendable ones.
+ */
+export async function processFirstAttempts({ limit = 25 } = {}): Promise<RecoveryRunResult[]> {
+  const since = new Date(Date.now() - RECOVERY_SEND_MAX_AGE_MS).toISOString()
+  const pageSize = limit * 4
   const results: RecoveryRunResult[] = []
+  const seen = new Set<string>()
+  let used = 0
 
-  for (const cart of pending.filter((row) => !attempted.has(row.id)).slice(0, limit)) {
-    try {
-      const phoneText = cart.customer_phone?.trim() ?? ''
-      const whatsappConsent = cart.sms_marketing_consent === true
-      const whatsappSendable =
-        Boolean(phoneText) &&
-        resolveWhatsAppRecipient(phoneText).ok &&
-        (brand.isDefault || whatsappConsent)
-      const platform =
-        !brand.isDefault && !whatsappSendable ? await loadCartPlatform(cart.id) : null
-      const channel = cronFirstChannel({
-        isDefaultBrand: brand.isDefault,
-        platform,
-        phone: cart.customer_phone,
-        whatsappConsent,
-        emailConsent: cart.email_marketing_consent === true,
-      })
-      if (channel === 'email') {
-        results.push(await attemptEmailFirst(cart))
-        continue
-      }
-      if (channel === 'skip_missing_phone') {
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'missing_phone' })
-        continue
-      }
-      if (channel === 'skip_no_consent') {
-        await markCartEmailSkipped(cart.id, NO_MARKETING_CONSENT)
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: NO_MARKETING_CONSENT })
-        continue
-      }
+  for (let page = 0; page < FIRST_ATTEMPT_MAX_PAGES && used < limit; page++) {
+    // Offsets can shift as earlier carts leave 'pending'; a cart skipped that
+    // way is picked up by the next run, and `seen` guards against repeats.
+    const { scanned, carts } = await loadFirstAttemptPage(since, page * pageSize, pageSize)
 
-      if (!(await claimCartForFirstAttempt(cart.id))) {
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'already_claimed' })
-        continue
-      }
-
-      // The Shopify webhook may have dispatched between our query and claim.
-      if (await cartHasMessageRow(cart.id)) {
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'already_attempted' })
-        continue
-      }
-
-      const recipient = resolveWhatsAppRecipient(phoneText)
-      if (!recipient.ok) {
-        console.warn('WhatsApp recovery not sent — phone not sendable', {
-          cartId: cart.id,
-          reason: recipient.error,
-          phone: maskPhone(cart.customer_phone),
+    for (const cart of carts) {
+      if (used >= limit) break
+      if (seen.has(cart.id)) continue
+      seen.add(cart.id)
+      try {
+        const phoneText = cart.customer_phone?.trim() ?? ''
+        const whatsappConsent = cart.sms_marketing_consent === true
+        const whatsappSendable =
+          Boolean(phoneText) &&
+          resolveWhatsAppRecipient(phoneText).ok &&
+          (brand.isDefault || whatsappConsent)
+        const platform =
+          !brand.isDefault && !whatsappSendable ? await loadCartPlatform(cart.id) : null
+        const channel = cronFirstChannel({
+          isDefaultBrand: brand.isDefault,
+          platform,
+          phone: cart.customer_phone,
+          whatsappConsent,
+          emailConsent: cart.email_marketing_consent === true,
         })
-        await recordCartSendFailure(cart.id, recipient.error, { final: true })
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'failed', reason: recipient.error })
-        continue
-      }
+        if (channel === 'skip_missing_phone') {
+          // Stays pending (a phone may arrive later) and does not use a slot.
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'missing_phone' })
+          continue
+        }
+        used++
+        if (channel === 'email') {
+          results.push(await attemptEmailFirst(cart))
+          continue
+        }
+        if (channel === 'skip_no_consent') {
+          await markCartEmailSkipped(cart.id, NO_MARKETING_CONSENT)
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: NO_MARKETING_CONSENT })
+          continue
+        }
 
-      const phone = `+${recipient.to}`
-      const { data: messageRow, error: insertError } = await supabaseAdmin
-        .from('messages')
-        .insert({
-          cart_id: cart.id,
-          store_id: cart.store_id,
+        if (!(await claimCartForFirstAttempt(cart.id))) {
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'already_claimed' })
+          continue
+        }
+
+        // The Shopify webhook may have dispatched between our query and claim.
+        if (await cartHasMessageRow(cart.id)) {
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'already_attempted' })
+          continue
+        }
+
+        const recipient = resolveWhatsAppRecipient(phoneText)
+        if (!recipient.ok) {
+          console.warn('WhatsApp recovery not sent — phone not sendable', {
+            cartId: cart.id,
+            reason: recipient.error,
+            phone: maskPhone(cart.customer_phone),
+          })
+          await recordCartSendFailure(cart.id, recipient.error, { final: true })
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'failed', reason: recipient.error })
+          continue
+        }
+
+        const phone = `+${recipient.to}`
+        const { data: messageRow, error: insertError } = await supabaseAdmin
+          .from('messages')
+          .insert({
+            cart_id: cart.id,
+            store_id: cart.store_id,
+            phone,
+            template_name: RECOVERY_TEMPLATE_NAME,
+            status: 'queued',
+            attempt_count: 0,
+            next_retry_at: null,
+          })
+          .select('id')
+          .single()
+
+        if (insertError || !messageRow?.id) {
+          console.error(`Failed to insert message row for cart ${cart.id}:`, insertError?.message)
+          results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'message_insert_failed' })
+          continue
+        }
+
+        const send = await sendRecoveryTemplate({
           phone,
-          template_name: RECOVERY_TEMPLATE_NAME,
-          status: 'queued',
-          attempt_count: 0,
-          next_retry_at: null,
+          customerName: cart.customer_name,
+          checkoutUrl: cart.checkout_url || getTrackedRecoveryUrl(cart.id),
         })
-        .select('id')
-        .single()
 
-      if (insertError || !messageRow?.id) {
-        console.error(`Failed to insert message row for cart ${cart.id}:`, insertError?.message)
-        results.push({ id: cart.id, cartId: cart.id, outcome: 'skipped', reason: 'message_insert_failed' })
-        continue
+        const decision = await recordAttemptOutcome({
+          messageId: messageRow.id,
+          cartId: cart.id,
+          attemptsMade: 1,
+          accepted: send.success,
+          whatsappMessageId: send.messageId,
+          error: send.error,
+        })
+
+        results.push({
+          id: messageRow.id,
+          cartId: cart.id,
+          outcome: outcomeFromDecision(decision),
+          reason: send.success ? null : redactSecrets(send.error || ''),
+        })
+      } catch (err) {
+        const message = redactSecrets(err instanceof Error ? err.message : String(err))
+        console.error(`First-attempt recovery failed for cart ${cart.id}:`, message)
+        results.push({
+          id: cart.id,
+          cartId: cart.id,
+          outcome: 'skipped',
+          reason: message,
+        })
       }
-
-      const send = await sendRecoveryTemplate({
-        phone,
-        customerName: cart.customer_name,
-        checkoutUrl: cart.checkout_url || getTrackedRecoveryUrl(cart.id),
-      })
-
-      const decision = await recordAttemptOutcome({
-        messageId: messageRow.id,
-        cartId: cart.id,
-        attemptsMade: 1,
-        accepted: send.success,
-        whatsappMessageId: send.messageId,
-        error: send.error,
-      })
-
-      results.push({
-        id: messageRow.id,
-        cartId: cart.id,
-        outcome: outcomeFromDecision(decision),
-        reason: send.success ? null : redactSecrets(send.error || ''),
-      })
-    } catch (err) {
-      const message = redactSecrets(err instanceof Error ? err.message : String(err))
-      console.error(`First-attempt recovery failed for cart ${cart.id}:`, message)
-      results.push({
-        id: cart.id,
-        cartId: cart.id,
-        outcome: 'skipped',
-        reason: message,
-      })
     }
+
+    if (scanned < pageSize) break
   }
 
   return results
