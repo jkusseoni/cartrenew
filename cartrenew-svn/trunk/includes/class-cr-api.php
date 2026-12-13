@@ -20,7 +20,7 @@ class CartRenew_WC_API {
 			return new WP_Error( 'cartrenew_not_configured', 'CartRenew store_id / api_key not set.' );
 		}
 
-		$endpoint = trailingslashit( $settings['api_base'] ) . 'abandoned-cart';
+		$endpoint = CartRenew_WC_Settings::api_base() . 'abandoned-cart';
 
 		// Send only what the message needs (no product ids / variation data).
 		$items = array();
@@ -75,7 +75,73 @@ class CartRenew_WC_API {
 			return new WP_Error(
 				'cartrenew_api_error',
 				sprintf( 'CartRenew API returned HTTP %d', $code ),
-				array( 'body' => wp_remote_retrieve_body( $response ) )
+				array(
+					'status' => (int) $code,
+					'body'   => wp_remote_retrieve_body( $response ),
+				)
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * True when a failed request is worth trying again: no HTTP answer at all
+	 * (timeout, DNS, connection) or a server error. A 4xx means CartRenew
+	 * refused this cart, and resending it would get the same answer.
+	 */
+	public static function is_retryable( $error ) {
+		if ( ! is_wp_error( $error ) ) {
+			return false;
+		}
+		$data   = $error->get_error_data();
+		$status = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : 0;
+		return 0 === $status || $status >= 500;
+	}
+
+	/**
+	 * Tells CartRenew that a cart it sent a reminder for turned into a paid
+	 * order, so the cart is closed and the sale shows on the merchant's
+	 * dashboard. Sends the store ID, the cart key CartRenew already has, the
+	 * order number, total and currency. No customer details.
+	 */
+	public static function report_order( $cart_key, $order ) {
+		$settings = CartRenew_WC_Settings::get_settings();
+
+		if ( empty( $settings['store_id'] ) || empty( $settings['api_key'] ) ) {
+			return new WP_Error( 'cartrenew_not_configured', 'CartRenew store_id / api_key not set.' );
+		}
+
+		$response = wp_remote_post(
+			CartRenew_WC_Settings::api_base() . 'order-completed',
+			array(
+				'timeout' => 15,
+				'headers' => array(
+					'Content-Type'  => 'application/json',
+					'Authorization' => 'Bearer ' . $settings['api_key'],
+				),
+				'body'    => wp_json_encode(
+					array(
+						'store_id'    => $settings['store_id'],
+						'cart_key'    => $cart_key,
+						'order_id'    => $order->get_id(),
+						'order_total' => (float) $order->get_total(),
+						'currency'    => $order->get_currency(),
+					)
+				),
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		if ( $code < 200 || $code >= 300 ) {
+			return new WP_Error(
+				'cartrenew_api_error',
+				sprintf( 'CartRenew API returned HTTP %d', $code ),
+				array( 'status' => $code )
 			);
 		}
 

@@ -76,11 +76,9 @@ class CartRenew_WC_Feedback {
 		$comment = isset( $_POST['comment'] ) ? sanitize_textarea_field( wp_unslash( $_POST['comment'] ) ) : '';
 		$comment = mb_substr( $comment, 0, 500 );
 
-		$settings = CartRenew_WC_Settings::get_settings();
-
 		// Fire-and-forget: never delay or block deactivation on this request.
 		wp_remote_post(
-			trailingslashit( $settings['api_base'] ) . 'feedback',
+			CartRenew_WC_Settings::api_base() . 'feedback',
 			array(
 				'timeout'  => 5,
 				'blocking' => false,

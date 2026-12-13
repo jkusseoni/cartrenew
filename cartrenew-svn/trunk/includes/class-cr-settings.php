@@ -69,9 +69,8 @@ class CartRenew_WC_Settings {
 			exit;
 		}
 
-		$settings = self::get_settings();
 		$response = wp_remote_post(
-			trailingslashit( $settings['api_base'] ) . 'register-store',
+			self::api_base() . 'register-store',
 			array(
 				'timeout' => 20,
 				'headers' => array( 'Content-Type' => 'application/json' ),
@@ -224,7 +223,9 @@ class CartRenew_WC_Settings {
 			$sanitized['api_key'] = sanitize_text_field( $input['api_key'] );
 		}
 		if ( isset( $input['api_base'] ) ) {
-			$sanitized['api_base'] = esc_url_raw( $input['api_base'] );
+			// The API key travels to this address, so only https is accepted.
+			$base                  = esc_url_raw( trim( $input['api_base'] ), array( 'https' ) );
+			$sanitized['api_base'] = $base ? $base : CARTRENEW_WC_DEFAULT_API_BASE;
 		}
 		if ( isset( $input['abandon_minutes'] ) ) {
 			$sanitized['abandon_minutes'] = absint( $input['abandon_minutes'] );
@@ -239,13 +240,25 @@ class CartRenew_WC_Settings {
 		return $sanitized;
 	}
 
+	/**
+	 * Base URL of the CartRenew API. Falls back to the default unless the saved
+	 * value is an https URL, because the API key is sent there.
+	 */
+	public static function api_base() {
+		$settings = self::get_settings();
+		$base     = apply_filters( 'cartrenew_wc_api_base', $settings['api_base'] );
+		if ( ! is_string( $base ) || 0 !== strpos( $base, 'https://' ) ) {
+			$base = CARTRENEW_WC_DEFAULT_API_BASE;
+		}
+		return trailingslashit( $base );
+	}
+
 	public static function get_settings() {
 		$defaults = array(
 			'store_id'          => '',
 			'api_key'           => '',
 			'api_base'          => CARTRENEW_WC_DEFAULT_API_BASE,
 			'abandon_minutes'   => 20,
-			'consent_default'   => 'unchecked', // 'checked' or 'unchecked'
 			'enabled'           => 1,
 		);
 		$saved = get_option( self::OPTION_KEY, array() );
@@ -307,7 +320,7 @@ class CartRenew_WC_Settings {
 						<th scope="row"><label for="cr_api_base"><?php esc_html_e( 'API Base URL', 'cartrenew-for-woocommerce' ); ?></label></th>
 						<td>
 							<input type="url" id="cr_api_base" name="<?php echo esc_attr( self::OPTION_KEY ); ?>[api_base]" value="<?php echo esc_attr( $s['api_base'] ); ?>" class="regular-text" />
-							<p class="description"><?php esc_html_e( 'Leave default unless CartRenew support tells you otherwise.', 'cartrenew-for-woocommerce' ); ?></p>
+							<p class="description"><?php esc_html_e( 'Leave default unless CartRenew support tells you otherwise. Only https addresses are accepted.', 'cartrenew-for-woocommerce' ); ?></p>
 						</td>
 					</tr>
 					<tr>

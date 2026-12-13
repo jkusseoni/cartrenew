@@ -3,7 +3,7 @@ Contributors: cartrenew
 Tags: woocommerce, abandoned cart, whatsapp, cart recovery, cart abandonment
 Requires at least: 6.0
 Tested up to: 7.1
-Stable tag: 0.1.6
+Stable tag: 0.1.7
 Requires PHP: 7.4
 Requires Plugins: woocommerce
 License: GPLv2 or later
@@ -50,6 +50,8 @@ Most shoppers who add items to a cart never complete the purchase. CartRenew bri
 This plugin connects to CartRenew (https://www.cartrenew.com) to send abandoned-cart recovery messages via WhatsApp.
 
 It sends the following data when a cart is abandoned: store ID, cart contents (items and value), the customer's first name (if provided) and the customer's phone number (only if they have opted in via the consent checkbox on the cart or checkout page).
+
+When a shopper who got a CartRenew reminder later pays for an order, the plugin sends CartRenew the store ID, the cart ID CartRenew already has, the order number, the order total and the currency (https://www.cartrenew.com/api/woocommerce/order-completed), so the recovered sale shows on your CartRenew dashboard. No customer details are sent with it.
 
 When you click "Connect with one click" on the settings page, the plugin also sends the email address you enter, your site URL and your site name to CartRenew (https://www.cartrenew.com/api/woocommerce/register-store) once, to create your store and return your Store ID and API Key. Nothing is sent until you click that button.
 
@@ -106,7 +108,7 @@ Yes, CartRenew uses the official WhatsApp Business API to deliver recovery messa
 
 = Does this help with GDPR and other privacy rules? =
 
-The plugin only collects a phone number after an explicit, unticked-by-default opt-in, and removes its data table when you delete the plugin. Whether your store meets GDPR or other local rules also depends on your own privacy policy and how you use the data, so please check with your legal adviser.
+The plugin only collects a phone number after an explicit, unticked-by-default opt-in, and saves when the shopper agreed and the exact wording they agreed to. It adds CartRenew to WordPress's **Tools → Export Personal Data** and **Tools → Erase Personal Data** (found by the shopper's email address), adds a suggested paragraph to **Settings → Privacy → Policy Guide**, deletes saved carts from your database after 30 days, and removes its data table when you delete the plugin. Whether your store meets GDPR or other local rules also depends on your own privacy policy and how you use the data, so please check with your legal adviser.
 
 = What happens to my data if I delete the plugin? =
 
@@ -119,6 +121,17 @@ Deleting the plugin from the Plugins screen removes the `wp_cartrenew_carts` tab
 3. WhatsApp opt-in at checkout, using the billing phone number
 
 == Changelog ==
+= 0.1.7 =
+* New: when a shopper pays for an order after a CartRenew reminder (including through the WhatsApp restore link on another device), the sale is reported to CartRenew and shows as recovered on your dashboard.
+* New: CartRenew data in WordPress's personal data export and erase tools, and a suggested privacy policy paragraph.
+* New: saved carts are deleted after 30 days.
+* New: the opt-in now records when the shopper agreed and the exact wording shown.
+* Fixed: a temporary network or server error no longer stops a reminder for good; the cart is tried again up to 3 times.
+* Security: the API address must use https.
+* Debug messages are only written to the log when WP_DEBUG_LOG is on.
+* Uninstall now cleans up every site on a multisite network.
+* Removed the unused "consent default" setting.
+
 = 0.1.6 =
 * Fixed: on the block-based WooCommerce cart the WhatsApp opt-in box could overlap the cart items. It now sits under the items.
 
@@ -157,6 +170,9 @@ Deleting the plugin from the Plugins screen removes the `wp_cartrenew_carts` tab
 * CartRenew API integration for WhatsApp message delivery
 
 == Upgrade Notice ==
+= 0.1.7 =
+Shows recovered sales on your CartRenew dashboard, adds personal data export and erase, and deletes saved carts after 30 days.
+
 = 0.1.6 =
 Fixes the WhatsApp opt-in box overlapping the cart on the block-based WooCommerce cart.
 

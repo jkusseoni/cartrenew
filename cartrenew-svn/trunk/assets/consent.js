@@ -133,6 +133,7 @@ jQuery(function ($) {
 		var data = {
 			action: 'cartrenew_save_consent',
 			nonce: cfg.nonce,
+			context: isCheckout ? 'checkout' : 'cart',
 			consent: $('#cartrenew_consent').is(':checked') ? 'yes' : 'no'
 		};
 

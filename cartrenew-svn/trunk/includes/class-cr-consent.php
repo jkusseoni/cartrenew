@@ -32,6 +32,17 @@ class CartRenew_WC_Consent {
 
 	private static $rendered = false;
 
+	/**
+	 * The exact opt-in sentence shown to the shopper. Also stored with the cart
+	 * as the record of what they agreed to.
+	 */
+	public static function consent_label( $context ) {
+		if ( 'checkout' === $context ) {
+			return __( 'Remind me on WhatsApp (using the phone number above) if I don\'t complete this order.', 'cartrenew-for-woocommerce' );
+		}
+		return __( 'Yes, remind me on WhatsApp if I leave items in my cart.', 'cartrenew-for-woocommerce' );
+	}
+
 	private static function is_cart_context() {
 		return function_exists( 'is_cart' ) && is_cart();
 	}
@@ -156,7 +167,7 @@ class CartRenew_WC_Consent {
 			<?php if ( $is_checkout ) : ?>
 				<label style="display:block;margin-bottom:8px;">
 					<input type="checkbox" id="cartrenew_consent" <?php echo esc_attr( $checked ); ?> />
-					<?php esc_html_e( 'Remind me on WhatsApp (using the phone number above) if I don\'t complete this order.', 'cartrenew-for-woocommerce' ); ?>
+					<?php echo esc_html( self::consent_label( 'checkout' ) ); ?>
 				</label>
 			<?php else : ?>
 				<p style="margin-top:0;font-weight:600;">
@@ -167,7 +178,7 @@ class CartRenew_WC_Consent {
 				</p>
 				<label style="display:block;margin-bottom:8px;">
 					<input type="checkbox" id="cartrenew_consent" <?php echo esc_attr( $checked ); ?> />
-					<?php esc_html_e( 'Yes, remind me on WhatsApp if I leave items in my cart.', 'cartrenew-for-woocommerce' ); ?>
+					<?php echo esc_html( self::consent_label( 'cart' ) ); ?>
 				</label>
 			<?php endif; ?>
 			<span id="cartrenew-consent-status" style="font-size:12px;color:#666;"></span>
@@ -198,7 +209,20 @@ class CartRenew_WC_Consent {
 			if ( '' !== $name ) {
 				WC()->session->set( 'cartrenew_name', mb_substr( $name, 0, 100 ) );
 			}
+			$was = WC()->session->get( 'cartrenew_consent', '' );
 			WC()->session->set( 'cartrenew_consent', $consent );
+
+			if ( 'yes' === $consent ) {
+				// Keep the time of the first "yes"; a re-save doesn't move it.
+				if ( 'yes' !== $was || ! WC()->session->get( 'cartrenew_consent_at', '' ) ) {
+					$context = isset( $_POST['context'] ) && 'checkout' === $_POST['context'] ? 'checkout' : 'cart';
+					WC()->session->set( 'cartrenew_consent_at', gmdate( 'Y-m-d H:i:s' ) );
+					WC()->session->set( 'cartrenew_consent_text', self::consent_label( $context ) );
+				}
+			} else {
+				WC()->session->set( 'cartrenew_consent_at', '' );
+				WC()->session->set( 'cartrenew_consent_text', '' );
+			}
 		}
 
 		// Immediately upsert into the tracking table too, so the cron sweep
