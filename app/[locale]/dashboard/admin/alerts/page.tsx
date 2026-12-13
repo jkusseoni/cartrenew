@@ -1,14 +1,10 @@
 import React from 'react'
 import AlertsTableClient from './AlertsTableClient'
 import { supabaseAdmin } from '@/lib/supabase'
-import { auth } from '@clerk/nextjs/server'
-import { redirect } from 'next/navigation'
+import { requireAdminPage } from '@/lib/api-auth'
 
 export default async function Page() {
-  const { userId } = await auth()
-  if (!userId) {
-    redirect('/sign-in')
-  }
+  await requireAdminPage()
 
   const { data: alertsData } = await supabaseAdmin
     .from('alerts')

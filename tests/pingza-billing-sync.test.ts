@@ -74,8 +74,9 @@ test("stale inactive subscription webhooks are ignored unless they match current
   )
 })
 
-test("resolveBillingPlanId prefers return-URL plan then subscription name", () => {
-  assert.equal(resolveBillingPlanId({ preferredPlan: "starter" }), "starter")
+test("resolveBillingPlanId uses the subscription name; return-URL plan is not trusted", () => {
+  assert.equal(resolveBillingPlanId({ preferredPlan: "starter" }), null)
+  assert.equal(resolveBillingPlanId({ preferredPlan: "scale", subscriptionName: "Pingza Starter" }), "starter")
   assert.equal(resolveBillingPlanId({ subscriptionName: "Pingza Growth" }), "growth")
   assert.equal(resolveBillingPlanId({ existingPlan: "scale" }), "scale")
   assert.equal(resolveBillingPlanId({}), null)

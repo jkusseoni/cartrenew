@@ -53,14 +53,19 @@ export function pickActiveSubscription<
   return active.find((sub) => isLiveSubscriptionStatus(sub.status)) ?? null
 }
 
+/**
+ * The plan comes from the Shopify subscription name. `preferredPlan` (the
+ * unauthenticated `?plan=` on the return URL) is only accepted when it matches
+ * that subscription; otherwise it is ignored.
+ */
 export function resolveBillingPlanId(options: {
   preferredPlan?: string | null
   subscriptionName?: string | null
   existingPlan?: string | null
 }): ShopifyBillingPlanId | null {
-  const preferred = options.preferredPlan?.trim().toLowerCase()
-  if (preferred && isShopifyBillingPlanId(preferred)) return preferred
   const inferred = inferPlanIdFromSubscriptionName(options.subscriptionName)
+  const preferred = options.preferredPlan?.trim().toLowerCase()
+  if (inferred && preferred === inferred) return preferred
   if (inferred) return inferred
   const existing = options.existingPlan?.trim().toLowerCase()
   if (existing && isShopifyBillingPlanId(existing)) return existing
@@ -90,7 +95,7 @@ export async function syncStoreBillingFromShopify(options: {
   storeId: string
   shop: string
   accessToken: string
-  /** plan=starter from the return URL */
+  /** plan=starter from the return URL — only used when it matches the subscription */
   preferredPlan?: string | null
   preferredSubscriptionId?: string | null
   existingPlan?: string | null

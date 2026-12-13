@@ -8,9 +8,11 @@ import { supabaseAdmin } from "@/lib/supabase";
 import { getValidShopifyAccessToken } from "@/lib/shopify/access-token";
 import {
   getActiveAppSubscriptions,
+  getAppSubscriptionByChargeId,
+  isDeclinedSubscription,
   toDbBillingStatus,
 } from "@/lib/shopify/billing";
-import { syncStoreBillingFromShopify } from "@/lib/shopify/billing-sync";
+import { resolveBillingPlanId, syncStoreBillingFromShopify } from "@/lib/shopify/billing-sync";
 import { getShopifyAppUrl, isValidShopDomain } from "@/lib/shopify/config";
 
 /**
@@ -20,7 +22,11 @@ import { getShopifyAppUrl, isValidShopDomain } from "@/lib/shopify/config";
  * We re-query active subscriptions, persist status, then return to the embedded app.
  *
  * Pingza (!brand.isDefault): retrying sync helper + charge_id on the return URL.
- * CartRenew (default brand): same path as main — single poll, no billing-sync import use.
+ * CartRenew (default brand): single activeSubscriptions poll.
+ *
+ * This route is unauthenticated: `plan` and `charge_id` are untrusted. The
+ * stored plan comes from the Shopify subscription name, and a store is only
+ * marked declined when Shopify reports that charge as DECLINED for this shop.
  */
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
@@ -57,8 +63,13 @@ export async function GET(req: NextRequest) {
           reason: "callback",
         });
 
-        if (!result.synced && chargeId) {
-          // Merchant may have declined — mark pending as declined when no active sub.
+        if (
+          !result.synced &&
+          isDeclinedSubscription(
+            await getAppSubscriptionByChargeId(shop, token.accessToken, chargeId)
+          )
+        ) {
+          // Shopify confirms this shop's charge was declined.
           await supabaseAdmin
             .from("stores")
             .update({ billing_status: "declined" })
@@ -87,12 +98,20 @@ export async function GET(req: NextRequest) {
             .update({
               billing_status: toDbBillingStatus(match.status),
               shopify_subscription_id: match.id,
-              billing_plan: plan || store.billing_plan || null,
+              billing_plan: resolveBillingPlanId({
+                preferredPlan: plan,
+                subscriptionName: match.name,
+                existingPlan: store.billing_plan,
+              }),
               billing_current_period_end: match.currentPeriodEnd,
             })
             .eq("id", store.id);
-        } else if (chargeId) {
-          // Merchant may have declined — mark pending as declined when no active sub.
+        } else if (
+          isDeclinedSubscription(
+            await getAppSubscriptionByChargeId(shop, store.shopify_access_token, chargeId)
+          )
+        ) {
+          // Shopify confirms this shop's charge was declined.
           await supabaseAdmin
             .from("stores")
             .update({ billing_status: "declined" })

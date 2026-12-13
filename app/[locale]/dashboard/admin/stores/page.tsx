@@ -1,10 +1,13 @@
 import { supabaseAdmin } from '@/lib/supabase'
+import { requireAdminPage } from '@/lib/api-auth'
 import StoresTableClient from './StoresTableClient'
 import PendingMessagesClient from '../messages/PendingMessagesClient'
 
 export const revalidate = 0
 
 export default async function AdminStoresPage() {
+  await requireAdminPage()
+
   const { data } = await supabaseAdmin
     .from('stores')
     .select('id, shopify_domain, webhook_ids, clerk_user_id, whatsapp_phone_id, updated_at')

@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 import { NextResponse } from 'next/server'
-import { getAuth } from '@clerk/nextjs/server'
+import { requireAdmin } from '@/lib/api-auth'
 import { processDueRetries } from '@/lib/services/recovery-dispatch'
 import { hasWhatsAppCredentials } from '@/lib/services/whatsapp-meta'
 
@@ -13,14 +13,9 @@ import { hasWhatsAppCredentials } from '@/lib/services/whatsapp-meta'
  */
 export async function POST(req: Request) {
   try {
-    // Simple protection: allow Clerk-authenticated admin users OR a signed secret header.
-    const adminSecret = process.env.ADMIN_PROCESS_SECRET
-    const providedSecret = req.headers.get('x-admin-secret')
-    const userId = process.env.NODE_ENV === 'development' ? 'dev-admin' : getAuth(req as any).userId
-
-    if (!userId && (!adminSecret || providedSecret !== adminSecret)) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
+    // Admin role (Clerk publicMetadata.role) or ADMIN_PROCESS_SECRET header.
+    const unauthorized = await requireAdmin(req)
+    if (unauthorized) return unauthorized
 
     if (!hasWhatsAppCredentials()) {
       return NextResponse.json({ error: 'WhatsApp credentials missing or placeholder' }, { status: 500 })
