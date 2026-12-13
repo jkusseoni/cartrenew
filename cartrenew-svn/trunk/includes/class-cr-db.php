@@ -39,8 +39,10 @@ class CartRenew_WC_DB {
 			last_activity DATETIME NOT NULL,
 			created_at DATETIME NOT NULL,
 			sent_at DATETIME NULL,
+			restore_token VARCHAR(64) NULL,
 			PRIMARY KEY  (id),
 			KEY cart_key (cart_key),
+			KEY restore_token (restore_token),
 			KEY status (status),
 			KEY phone_number (phone_number)
 		) {$charset_collate};";
@@ -81,6 +83,7 @@ class CartRenew_WC_DB {
 		}
 
 		$data['cart_key']      = $cart_key;
+		$data['restore_token'] = wp_generate_password( 32, false );
 		$data['last_activity'] = $now;
 		$data['created_at']    = $now;
 		if ( empty( $data['status'] ) ) {
@@ -103,60 +106,45 @@ class CartRenew_WC_DB {
 		$wpdb->update( $table, $data, array( 'cart_key' => $cart_key ) );
 	}
 
-	public static function get_cart( $cart_key ) {
+	/**
+	 * "$seconds ago" as a DATETIME string in the site's local time.
+	 *
+	 * last_activity is stored with current_time( 'mysql' ), i.e. local time
+	 * (UTC + gmt_offset), so the offset is ADDED to the UTC timestamp.
+	 */
+	public static function local_cutoff( $seconds ) {
+		$offset = (int) round( (float) get_option( 'gmt_offset' ) * HOUR_IN_SECONDS );
+		return gmdate( 'Y-m-d H:i:s', time() + $offset - (int) $seconds );
+	}
+
+	public static function get_by_token( $token ) {
 		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
 		return $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT * FROM {$wpdb->prefix}cartrenew_carts WHERE cart_key = %s",
-				$cart_key
+				"SELECT * FROM {$wpdb->prefix}cartrenew_carts WHERE restore_token = %s LIMIT 1",
+				$token
 			)
 		);
 	}
 
 	/**
-	 * Finds a cart already handed to CartRenew in the last $days days whose
-	 * phone matches the order's billing phone. Covers a shopper who opens the
-	 * WhatsApp link on another device, where the session cart key differs.
-	 * Compares the last 10 digits only, since the consent form and the
-	 * checkout form may format the country code differently.
+	 * Rows created before restore links existed have no token yet.
 	 */
-	public static function find_handed_over_cart_by_phone( $phone, $days = 7 ) {
+	public static function ensure_token( $cart_row ) {
 		global $wpdb;
 
-		$digits = preg_replace( '/\D+/', '', (string) $phone );
-		if ( strlen( $digits ) < 8 ) {
-			return null;
+		if ( ! empty( $cart_row->restore_token ) ) {
+			return $cart_row->restore_token;
 		}
-		$tail   = substr( $digits, -10 );
-		$cutoff = wp_date( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
 
+		$token = wp_generate_password( 32, false );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT * FROM {$wpdb->prefix}cartrenew_carts
-				 WHERE status IN (%s, %s)
-				 AND phone_number IS NOT NULL
-				 AND sent_at >= %s
-				 ORDER BY sent_at DESC
-				 LIMIT 200",
-				'sent',
-				'send_failed',
-				$cutoff
-			)
-		);
-
-		foreach ( (array) $rows as $row ) {
-			$row_digits = preg_replace( '/\D+/', '', (string) $row->phone_number );
-			if ( strlen( $row_digits ) >= 8 && substr( $row_digits, -10 ) === $tail ) {
-				return $row;
-			}
-		}
-
-		return null;
+		$wpdb->update( self::table_name(), array( 'restore_token' => $token ), array( 'id' => $cart_row->id ) );
+		return $token;
 	}
 
 	/**
@@ -166,11 +154,10 @@ class CartRenew_WC_DB {
 	public static function get_abandoned_carts( $minutes = 20, $limit = 50 ) {
 		global $wpdb;
 
-		// last_activity is stored in the site's local time (current_time( 'mysql' )),
-		// so the cutoff must be local time too. The old formula subtracted the
-		// UTC offset instead of adding it, which delayed every reminder by twice
-		// the offset (11 hours for a store set to India time).
-		$cutoff = wp_date( 'Y-m-d H:i:s', time() - ( $minutes * 60 ) );
+		$cutoff = self::local_cutoff( $minutes * 60 );
+
+		// Don't message very old carts (e.g. after a paused period or an outage).
+		$oldest = self::local_cutoff( 2 * DAY_IN_SECONDS );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
@@ -181,12 +168,14 @@ class CartRenew_WC_DB {
 				 AND consent = %d
 				 AND phone_number IS NOT NULL AND phone_number != %s
 				 AND last_activity <= %s
+				 AND last_activity >= %s
 				 ORDER BY last_activity ASC
 				 LIMIT %d",
 				'tracking',
 				1,
 				'',
 				$cutoff,
+				$oldest,
 				$limit
 			)
 		);
