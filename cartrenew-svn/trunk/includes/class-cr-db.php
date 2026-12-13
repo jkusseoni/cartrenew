@@ -8,9 +8,16 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * Table: {prefix}cartrenew_carts
  * One row per tracked cart (keyed by session/cart hash). Status moves:
- *   tracking -> pending_send -> sent -> recovered (or opted_out)
+ *   tracking -> sent -> recovered (or send_failed / opted_out)
+ * Rows are deleted RETENTION_DAYS after the cart's last activity.
  */
 class CartRenew_WC_DB {
+
+	/** Days a cart row (and its phone number) is kept after the last cart activity. */
+	const RETENTION_DAYS = 30;
+
+	/** Send attempts before a cart is given up as send_failed. */
+	const MAX_SEND_ATTEMPTS = 3;
 
 	public static function table_name() {
 		global $wpdb;
@@ -39,8 +46,13 @@ class CartRenew_WC_DB {
 			last_activity DATETIME NOT NULL,
 			created_at DATETIME NOT NULL,
 			sent_at DATETIME NULL,
+			restore_token VARCHAR(64) NULL,
+			consent_at DATETIME NULL,
+			consent_text VARCHAR(255) NULL,
+			send_attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
 			PRIMARY KEY  (id),
 			KEY cart_key (cart_key),
+			KEY restore_token (restore_token),
 			KEY status (status),
 			KEY phone_number (phone_number)
 		) {$charset_collate};";
@@ -81,6 +93,7 @@ class CartRenew_WC_DB {
 		}
 
 		$data['cart_key']      = $cart_key;
+		$data['restore_token'] = wp_generate_password( 32, false );
 		$data['last_activity'] = $now;
 		$data['created_at']    = $now;
 		if ( empty( $data['status'] ) ) {
@@ -117,46 +130,128 @@ class CartRenew_WC_DB {
 	}
 
 	/**
-	 * Finds a cart already handed to CartRenew in the last $days days whose
-	 * phone matches the order's billing phone. Covers a shopper who opens the
-	 * WhatsApp link on another device, where the session cart key differs.
-	 * Compares the last 10 digits only, since the consent form and the
-	 * checkout form may format the country code differently.
+	 * A send that failed for a reason that may pass (network error, CartRenew
+	 * 5xx): count the attempt and keep the cart in "tracking" so the next sweep
+	 * tries again. Returns the new attempt count.
 	 */
-	public static function find_handed_over_cart_by_phone( $phone, $days = 7 ) {
+	public static function count_failed_attempt( $cart_row ) {
 		global $wpdb;
 
-		$digits = preg_replace( '/\D+/', '', (string) $phone );
-		if ( strlen( $digits ) < 8 ) {
-			return null;
-		}
-		$tail   = substr( $digits, -10 );
-		$cutoff = wp_date( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
-
+		$attempts = (int) ( isset( $cart_row->send_attempts ) ? $cart_row->send_attempts : 0 ) + 1;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
-		$rows = $wpdb->get_results(
+		$wpdb->update( self::table_name(), array( 'send_attempts' => $attempts ), array( 'id' => $cart_row->id ) );
+		return $attempts;
+	}
+
+	/**
+	 * Deletes rows whose cart has been idle longer than RETENTION_DAYS.
+	 * Restore links stop working after 7 days and carts older than 2 days are
+	 * never messaged, so older rows only hold personal data.
+	 */
+	public static function purge_old_rows() {
+		global $wpdb;
+
+		$cutoff = self::local_cutoff( self::RETENTION_DAYS * DAY_IN_SECONDS );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- deleting expired rows
+		return (int) $wpdb->query(
 			$wpdb->prepare(
-				"SELECT * FROM {$wpdb->prefix}cartrenew_carts
-				 WHERE status IN (%s, %s)
-				 AND phone_number IS NOT NULL
-				 AND sent_at >= %s
-				 ORDER BY sent_at DESC
-				 LIMIT 200",
-				'sent',
-				'send_failed',
+				"DELETE FROM {$wpdb->prefix}cartrenew_carts WHERE last_activity < %s LIMIT 1000",
 				$cutoff
 			)
 		);
+	}
 
-		foreach ( (array) $rows as $row ) {
-			$row_digits = preg_replace( '/\D+/', '', (string) $row->phone_number );
-			if ( strlen( $row_digits ) >= 8 && substr( $row_digits, -10 ) === $tail ) {
-				return $row;
-			}
+	/**
+	 * Rows belonging to a person, for the WordPress personal-data exporter and
+	 * eraser: by cart key (logged-in user or the key saved on their orders)
+	 * and by the last 10 digits of their phone numbers.
+	 */
+	public static function find_for_person( $cart_keys, $phones ) {
+		global $wpdb;
+
+		$where = array();
+		$args  = array();
+
+		$cart_keys = array_values( array_unique( array_filter( array_map( 'strval', (array) $cart_keys ) ) ) );
+		if ( $cart_keys ) {
+			$where[] = 'cart_key IN (' . implode( ',', array_fill( 0, count( $cart_keys ), '%s' ) ) . ')';
+			$args    = array_merge( $args, $cart_keys );
 		}
 
-		return null;
+		$tails = array();
+		foreach ( (array) $phones as $phone ) {
+			$digits = preg_replace( '/\D+/', '', (string) $phone );
+			if ( strlen( $digits ) >= 8 ) {
+				$tails[] = substr( $digits, -10 );
+			}
+		}
+		$tails = array_values( array_unique( $tails ) );
+		if ( $tails ) {
+			$where[] = 'RIGHT(phone_number, 10) IN (' . implode( ',', array_fill( 0, count( $tails ), '%s' ) ) . ')';
+			$args    = array_merge( $args, $tails );
+		}
+
+		if ( ! $where ) {
+			return array();
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders built above, values passed to prepare().
+		return (array) $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}cartrenew_carts WHERE " . implode( ' OR ', $where ) . ' LIMIT 500', $args ) );
+	}
+
+	public static function delete_rows( $ids ) {
+		global $wpdb;
+
+		$ids = array_values( array_filter( array_map( 'absint', (array) $ids ) ) );
+		if ( ! $ids ) {
+			return 0;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders built from the id count.
+		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cartrenew_carts WHERE id IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', $ids ) );
+	}
+
+	/**
+	 * "$seconds ago" as a DATETIME string in the site's local time.
+	 *
+	 * last_activity is stored with current_time( 'mysql' ), i.e. local time
+	 * (UTC + gmt_offset), so the offset is ADDED to the UTC timestamp.
+	 */
+	public static function local_cutoff( $seconds ) {
+		$offset = (int) round( (float) get_option( 'gmt_offset' ) * HOUR_IN_SECONDS );
+		return gmdate( 'Y-m-d H:i:s', time() + $offset - (int) $seconds );
+	}
+
+	public static function get_by_token( $token ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
+		return $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT * FROM {$wpdb->prefix}cartrenew_carts WHERE restore_token = %s LIMIT 1",
+				$token
+			)
+		);
+	}
+
+	/**
+	 * Rows created before restore links existed have no token yet.
+	 */
+	public static function ensure_token( $cart_row ) {
+		global $wpdb;
+
+		if ( ! empty( $cart_row->restore_token ) ) {
+			return $cart_row->restore_token;
+		}
+
+		$token = wp_generate_password( 32, false );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
+		$wpdb->update( self::table_name(), array( 'restore_token' => $token ), array( 'id' => $cart_row->id ) );
+		return $token;
 	}
 
 	/**
@@ -166,11 +261,10 @@ class CartRenew_WC_DB {
 	public static function get_abandoned_carts( $minutes = 20, $limit = 50 ) {
 		global $wpdb;
 
-		// last_activity is stored in the site's local time (current_time( 'mysql' )),
-		// so the cutoff must be local time too. The old formula subtracted the
-		// UTC offset instead of adding it, which delayed every reminder by twice
-		// the offset (11 hours for a store set to India time).
-		$cutoff = wp_date( 'Y-m-d H:i:s', time() - ( $minutes * 60 ) );
+		$cutoff = self::local_cutoff( $minutes * 60 );
+
+		// Don't message very old carts (e.g. after a paused period or an outage).
+		$oldest = self::local_cutoff( 2 * DAY_IN_SECONDS );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- custom table, no core API available
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- transient cart data, caching not beneficial
@@ -181,12 +275,14 @@ class CartRenew_WC_DB {
 				 AND consent = %d
 				 AND phone_number IS NOT NULL AND phone_number != %s
 				 AND last_activity <= %s
+				 AND last_activity >= %s
 				 ORDER BY last_activity ASC
 				 LIMIT %d",
 				'tracking',
 				1,
 				'',
 				$cutoff,
+				$oldest,
 				$limit
 			)
 		);
