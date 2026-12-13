@@ -4,6 +4,7 @@ export const runtime = "nodejs";
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { syncClerkUser } from "@/lib/users/sync-clerk-user";
 
 type ClerkWebhookPayload = {
   type?: string;
@@ -69,21 +70,11 @@ export async function POST(req: Request) {
       );
     }
 
-    const user = await prisma.user.upsert({
-      where: {
-        id: userId,
-      },
-      create: {
-        id: userId,
-        email,
-        firstName: userData?.first_name ?? null,
-        lastName: userData?.last_name ?? null,
-      },
-      update: {
-        email,
-        firstName: userData?.first_name ?? null,
-        lastName: userData?.last_name ?? null,
-      },
+    const user = await syncClerkUser(prisma.user, {
+      id: userId,
+      email,
+      firstName: userData?.first_name ?? null,
+      lastName: userData?.last_name ?? null,
     });
 
     return NextResponse.json(

@@ -260,19 +260,13 @@ async function ensureCheckoutUserContext(
   const lastName = normalizeNullableString(user?.lastName);
   const { prisma } = await import("@/lib/prisma");
 
-  await prisma.user.upsert({
-    create: {
-      email,
-      firstName,
-      id: clerkUserId,
-      lastName,
-    },
-    update: {
-      email,
-      firstName,
-      lastName,
-    },
-    where: { id: clerkUserId },
+  const { syncClerkUser } = await import("@/lib/users/sync-clerk-user");
+
+  await syncClerkUser(prisma.user, {
+    email,
+    firstName,
+    id: clerkUserId,
+    lastName,
   });
 
   return {

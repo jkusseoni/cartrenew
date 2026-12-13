@@ -10,6 +10,7 @@ import {
   type LifetimeDealTierKey,
 } from "@/lib/ltd-tiers";
 import { prisma } from "@/lib/prisma";
+import { syncClerkUser } from "@/lib/users/sync-clerk-user";
 const TRACKING_PARAM_KEYS = [
   "utm_source",
   "utm_medium",
@@ -97,19 +98,11 @@ export async function POST(req: Request) {
 
     const userContext = await getHandshakeUserContext(authContext, payload);
 
-    await prisma.user.upsert({
-      create: {
-        email: userContext.email,
-        firstName: userContext.firstName,
-        id: authContext.userId,
-        lastName: userContext.lastName,
-      },
-      update: {
-        email: userContext.email,
-        firstName: userContext.firstName,
-        lastName: userContext.lastName,
-      },
-      where: { id: authContext.userId },
+    await syncClerkUser(prisma.user, {
+      email: userContext.email,
+      firstName: userContext.firstName,
+      id: authContext.userId,
+      lastName: userContext.lastName,
     });
 
     const merchant = await synchronizeMerchantContext(
